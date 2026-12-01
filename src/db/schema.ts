@@ -195,6 +195,7 @@ export const questionSets = sqliteTable(
     randomize: integer("randomize", { mode: "boolean" }).notNull().default(false),
     configJson: text("config_json").notNull(),
     questionsJson: text("questions_json").notNull(),
+    questionRevision: integer("question_revision").notNull().default(0),
     /** Unguessable capability used by the reusable, login-required assessment URL. */
     shareToken: text("share_token"),
     /** Normalized usernames that may take this set. Null or empty means anyone. */
@@ -209,6 +210,13 @@ export const questionSets = sqliteTable(
     uniqueIndex("question_sets_share_token_unique").on(table.shareToken),
   ],
 );
+
+export const questionSetRevisions = sqliteTable("question_set_revisions", {
+  questionSetId: text("question_set_id").notNull()
+    .references(() => questionSets.id, { onDelete: "cascade" }),
+  revision: integer("revision").notNull(),
+  questionsJson: text("questions_json").notNull(),
+}, (table) => [primaryKey({ columns: [table.questionSetId, table.revision] })]);
 
 export const attempts = sqliteTable(
   "attempts",
@@ -232,6 +240,8 @@ export const attempts = sqliteTable(
      */
     overallTimeLimitSeconds: integer("overall_time_limit_seconds"),
     questionOrderJson: text("question_order_json").notNull(),
+    // Unstarted attempts follow the current test. Starting fixes their question version.
+    questionRevision: integer("question_revision"),
     currentIndex: integer("current_index").notNull().default(0),
     // Start of the current question's active visit. Moving to another question rolls this
     // interval into that answer's duration before replacing the timestamp.

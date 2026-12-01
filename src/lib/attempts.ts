@@ -11,6 +11,7 @@ import {
   attemptFeedback,
   attemptQuestionFeedback,
   attempts,
+  questionSetRevisions,
   questionSets,
   users,
 } from "@/db/schema";
@@ -52,9 +53,13 @@ export async function createAttempt(input: {
   ownerUserId?: string;
   taker?: { id: string; username: string };
 }): Promise<{ attemptId: string }> {
+  return db.transaction(() => insertAttempt(input), { behavior: "immediate" });
+}
+
+function insertAttempt(input: Parameters<typeof createAttempt>[0]) {
   if (input.ownerUserId) {
     const limit = Math.max(1, Number(process.env.MAX_ATTEMPTS_PER_ACCOUNT ?? "500"));
-    const existing = await db
+    const existing = db
       .select({ total: count() })
       .from(attempts)
       .innerJoin(questionSets, eq(questionSets.id, attempts.questionSetId))
@@ -64,7 +69,7 @@ export async function createAttempt(input: {
       throw new Error(`Your account has reached its limit of ${limit} attempts.`);
     }
   }
-  const set = await db
+  const set = db
     .select()
     .from(questionSets)
     .where(
@@ -79,10 +84,11 @@ export async function createAttempt(input: {
   if (!set) throw new Error("Question set not found.");
 
   const questions = JSON.parse(set.questionsJson) as StoredQuestion[];
-  const order = orderQuestions(questions).map((question) => question.id);
+  const order = (set.questionRevision === 0 ? orderQuestions(questions) : questions)
+    .map((question) => question.id);
   const id = randomUUID();
 
-  await db.insert(attempts).values({
+  db.insert(attempts).values({
     id,
     questionSetId: input.questionSetId,
     overallTimeLimitSeconds: set.overallTimeLimitSeconds,
@@ -94,7 +100,7 @@ export async function createAttempt(input: {
     currentIndex: 0,
     status: "active",
     createdAt: new Date().toISOString(),
-  });
+  }).run();
   return { attemptId: id };
 }
 
@@ -228,45 +234,31 @@ export function attemptElapsedMs(
   );
 }
 
-export async function getAttemptState(
-  attemptId: string,
-): Promise<{ attempt?: AttemptView; result?: AssessmentResult; pendingEvaluation?: boolean }> {
-  const attempt = await db.select().from(attempts).where(eq(attempts.id, attemptId)).get();
-  if (!attempt) throw new Error("Attempt not found.");
+export async function getAttemptState(attemptId: string) {
+  return db.transaction(() => serveAttempt(attemptId), { behavior: "immediate" });
+}
+
+function serveAttempt(attemptId: string): { attempt?: AttemptView; result?: AssessmentResult; pendingEvaluation?: boolean } {
+  const { attempt, set, order, questionById } = loadAttemptContextLoose(attemptId);
 
   if (attempt.status === "graded" && attempt.gradingJson) {
-    const set = await db
-      .select({ contributions: questionSets.contributions })
-      .from(questionSets)
-      .where(eq(questionSets.id, attempt.questionSetId))
-      .get();
     const result = JSON.parse(attempt.gradingJson) as AssessmentResult;
     return {
       result: hydrateAssessmentResult(result, {
         takerUsername: attempt.takerUsername,
-        contributions: set?.contributions,
+        contributions: set.contributions,
       }),
     };
   }
   if (attempt.status === "submitted") return { pendingEvaluation: true };
 
-  const set = await db
-    .select()
-    .from(questionSets)
-    .where(eq(questionSets.id, attempt.questionSetId))
-    .get();
-  if (!set) throw new Error("Question set not found.");
-
-  const questions = JSON.parse(set.questionsJson) as StoredQuestion[];
-  const questionById = new Map(questions.map((question) => [question.id, question]));
-  const order = JSON.parse(attempt.questionOrderJson) as string[];
   const questionId = order[attempt.currentIndex];
   const question = questionById.get(questionId);
   if (!question) throw new Error("The attempt references a missing question.");
 
   const servedAt = new Date().toISOString();
   // The first serve stamps the question's first visit.
-  await db
+  db
     .insert(attemptAnswers)
     .values({
       id: randomUUID(),
@@ -281,23 +273,23 @@ export async function getAttemptState(
 
   const activeQuestionStartedAt = attempt.activeQuestionStartedAt ?? servedAt;
   const examStartedAt = proctoredAttempt(attemptId)?.examStartedAt;
-  if (!attempt.activeQuestionStartedAt) {
-    await db
+  if (!attempt.activeQuestionStartedAt || attempt.questionRevision === null) {
+    db
       .update(attempts)
-      .set({ activeQuestionStartedAt })
+      .set({ activeQuestionStartedAt, questionRevision: attempt.questionRevision ?? set.questionRevision })
       .where(eq(attempts.id, attemptId))
       .run();
   }
 
-  const answerRow = await getCurrentAnswer(attemptId, questionId);
-  const allAnswers = await db
+  const answerRow = getCurrentAnswer(attemptId, questionId);
+  const allAnswers = db
     .select({
       durationMs: attemptAnswers.durationMs,
       questionId: attemptAnswers.questionId,
       answerJson: attemptAnswers.answerJson,
     })
     .from(attemptAnswers)
-    .where(eq(attemptAnswers.attemptId, attemptId));
+    .where(eq(attemptAnswers.attemptId, attemptId)).all();
 
   const answerByQuestion = new Map(allAnswers.map((answer) => [answer.questionId, answer]));
   const draft = parseDraft(question, answerRow?.answerJson ?? null);
@@ -334,20 +326,17 @@ export async function getAttemptState(
 
 /** Pause the current question and serve another question from the fixed attempt order. */
 export async function navigateAttempt(attemptId: string, targetIndex: number) {
-  const quiz = await loadAttemptContext(attemptId);
-  if (quiz.attempt.status !== "active") throw new Error("This attempt is already complete.");
-  if (!Number.isInteger(targetIndex) || targetIndex < 0 || targetIndex >= quiz.order.length) {
-    throw new Error("Question position is out of range.");
-  }
-  if (targetIndex === quiz.attempt.currentIndex) return getAttemptState(attemptId);
-
-  const now = new Date();
-  db.transaction((tx) => {
-    const attempt = tx.select().from(attempts).where(eq(attempts.id, attemptId)).get();
-    if (!attempt || attempt.status !== "active" || attempt.currentIndex === targetIndex) return;
+  return db.transaction((tx) => {
+    const { attempt, order } = loadAttemptContext(attemptId);
+    if (attempt.status !== "active") throw new Error("This attempt is already complete.");
+    if (!Number.isInteger(targetIndex) || targetIndex < 0 || targetIndex >= order.length) {
+      throw new Error("Question position is out of range.");
+    }
+    if (targetIndex === attempt.currentIndex) return serveAttempt(attemptId);
+    const now = new Date();
     const current = tx.select().from(attemptAnswers).where(and(
       eq(attemptAnswers.attemptId, attemptId),
-      eq(attemptAnswers.questionId, quiz.order[attempt.currentIndex]),
+      eq(attemptAnswers.questionId, order[attempt.currentIndex]),
     )).get();
     if (current && attempt.activeQuestionStartedAt) {
       const visitMs = Math.max(0, now.getTime() - Date.parse(attempt.activeQuestionStartedAt));
@@ -356,8 +345,8 @@ export async function navigateAttempt(attemptId: string, targetIndex: number) {
     }
     tx.update(attempts).set({ currentIndex: targetIndex, activeQuestionStartedAt: now.toISOString() })
       .where(eq(attempts.id, attemptId)).run();
+    return serveAttempt(attemptId);
   }, { behavior: "immediate" });
-  return getAttemptState(attemptId);
 }
 
 /**
@@ -388,23 +377,28 @@ export async function getAttemptIntro(attemptId: string): Promise<AttemptIntro> 
 }
 
 /** Attempt plus its question set, without requiring a servable current question. */
-async function loadAttemptContextLoose(attemptId: string) {
-  const attempt = await db.select().from(attempts).where(eq(attempts.id, attemptId)).get();
-  if (!attempt) throw new Error("Attempt not found.");
-  const set = await db
-    .select()
-    .from(questionSets)
-    .where(eq(questionSets.id, attempt.questionSetId))
-    .get();
-  if (!set) throw new Error("Question set not found.");
-  const questions = JSON.parse(set.questionsJson) as StoredQuestion[];
+function loadAttemptContextLoose(attemptId: string) {
+  const row = db.select({ attempt: attempts, set: questionSets, archived: questionSetRevisions.questionsJson })
+    .from(attempts)
+    .innerJoin(questionSets, eq(questionSets.id, attempts.questionSetId))
+    .leftJoin(questionSetRevisions, and(
+      eq(questionSetRevisions.questionSetId, attempts.questionSetId),
+      eq(questionSetRevisions.revision, attempts.questionRevision),
+    ))
+    .where(eq(attempts.id, attemptId)).get();
+  if (!row) throw new Error("Attempt not found.");
+  const { attempt, set, archived } = row;
+  if (!archived && attempt.questionRevision !== null && attempt.questionRevision !== set.questionRevision) {
+    throw new Error("The saved questions for this attempt are unavailable.");
+  }
+  const questions = JSON.parse(archived ?? set.questionsJson) as StoredQuestion[];
   const order = JSON.parse(attempt.questionOrderJson) as string[];
   const questionById = new Map(questions.map((question) => [question.id, question]));
   return { attempt, set, questions, order, questionById };
 }
 
-export async function loadAttemptContext(attemptId: string) {
-  const context = await loadAttemptContextLoose(attemptId);
+export function loadAttemptContext(attemptId: string) {
+  const context = loadAttemptContextLoose(attemptId);
   const currentQuestion = context.questionById.get(
     context.order[context.attempt.currentIndex],
   );
@@ -492,7 +486,7 @@ export async function getAttemptOutline(attemptId: string): Promise<AttemptOutli
   };
 }
 
-export async function getCurrentAnswer(attemptId: string, questionId: string) {
+export function getCurrentAnswer(attemptId: string, questionId: string) {
   return db
     .select()
     .from(attemptAnswers)

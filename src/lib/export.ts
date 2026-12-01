@@ -9,6 +9,7 @@ import {
   attemptQuestionFeedback,
   attempts,
   conferenceSubmissions,
+  questionSetRevisions,
   questionSets,
   users,
 } from "@/db/schema";
@@ -149,6 +150,7 @@ export async function buildAnswerCsv(
       answer: attemptAnswers,
       attempt: attempts,
       set: questionSets,
+      archivedQuestions: questionSetRevisions.questionsJson,
       creatorUsername: users.username,
       examineeFeedbackSubmission: attemptFeedback,
       examineeQuestionFeedback: attemptQuestionFeedback,
@@ -157,6 +159,10 @@ export async function buildAnswerCsv(
     .from(attemptAnswers)
     .innerJoin(attempts, eq(attempts.id, attemptAnswers.attemptId))
     .innerJoin(questionSets, eq(questionSets.id, attempts.questionSetId))
+    .leftJoin(questionSetRevisions, and(
+      eq(questionSetRevisions.questionSetId, attempts.questionSetId),
+      eq(questionSetRevisions.revision, attempts.questionRevision),
+    ))
     .innerJoin(users, eq(users.id, questionSets.ownerUserId))
     .leftJoin(attemptFeedback, eq(attemptFeedback.attemptId, attempts.id))
     .leftJoin(conferenceSubmissions, eq(conferenceSubmissions.attemptId, attempts.id))
@@ -187,19 +193,21 @@ export async function buildAnswerCsv(
     answer,
     attempt,
     set,
+    archivedQuestions,
     creatorUsername,
     examineeFeedbackSubmission,
     examineeQuestionFeedback,
     disqualification,
   } of rows) {
-    if (!questionCache.has(set.id)) {
-      const parsed = parseJson<StoredQuestion[]>(set.questionsJson, []);
-      questionCache.set(set.id, new Map(parsed.map((q) => [q.id, q])));
+    const questionCacheKey = `${set.id}:${attempt.questionRevision ?? set.questionRevision}`;
+    if (!questionCache.has(questionCacheKey)) {
+      const parsed = parseJson<StoredQuestion[]>(archivedQuestions ?? set.questionsJson, []);
+      questionCache.set(questionCacheKey, new Map(parsed.map((q) => [q.id, q])));
     }
     if (!orderCache.has(attempt.id)) {
       orderCache.set(attempt.id, parseJson<string[]>(attempt.questionOrderJson, []));
     }
-    const question = questionCache.get(set.id)?.get(answer.questionId);
+    const question = questionCache.get(questionCacheKey)?.get(answer.questionId);
     const position = (orderCache.get(attempt.id) ?? []).indexOf(answer.questionId) + 1;
     const described = describeAnswer(question, answer.answerJson);
     const feedback = parseJson<{ feedback?: string }>(answer.feedbackJson, {}).feedback ?? "";

@@ -54,20 +54,35 @@ Each question presents a specific claim about the paper's methods, results, or d
  * Deliberately permissive, so a rubric mid-edit still autosaves; `fixedRubricProblems` says what
  * must be fixed before it can generate questions.
  */
+const fixedRubricLevelDraft = z.object({ label: z.string(), percent: z.number().min(0).max(100) });
+const fixedRubricCriterionDraft = z.object({
+  criterion: z.string().default(""),
+  description: z.string().default(""),
+  points: z.number().min(0).max(100),
+  descriptions: z.array(z.string()),
+});
+
+// A generated rubric can produce a starting table that needs editing before it fits the
+// manual editor's publishing limits. A saved inactive draft keeps that original content.
+export const fixedRubricEditDraftSchema = z.object({
+  summary: z.string().default(""),
+  levels: z.array(fixedRubricLevelDraft).min(1),
+  criteria: z.array(fixedRubricCriterionDraft),
+  gradingNote: z.string().default(""),
+});
+
 export const fixedRubricSchema = z.preprocess(
   upgradeLegacyFixedRubric,
-  z.object({
+  fixedRubricEditDraftSchema.extend({
     summary: z.string().max(2_000).default(""),
     levels: z
-      .array(z.object({ label: z.string().max(40), percent: z.number().min(0).max(100) }))
+      .array(fixedRubricLevelDraft.extend({ label: z.string().max(40) }))
       .min(1)
       .max(6),
     criteria: z
       .array(
-        z.object({
-          criterion: z.string().default(""),
+        fixedRubricCriterionDraft.extend({
           description: z.string().max(1_000).default(""),
-          points: z.number().min(0).max(100),
           /** One per level, in the same order as `levels`. */
           descriptions: z.array(z.string().max(1_000)).max(6),
         }),
@@ -298,6 +313,7 @@ export type QuestionSetOverviewItem = {
 
 export type QuestionSetOverview = {
   id: string;
+  questionRevision: number;
   /** Empty when the set was never named; `label` is what to display. */
   name: string;
   label: string;
@@ -413,6 +429,18 @@ const rubricCriterionSchema = z.object({
   guidance: z.string().min(1),
 });
 
+export const modelWrittenRubricSchema = z.object({
+  summary: z.string().min(1),
+  criteria: z.array(rubricCriterionSchema).min(1),
+});
+
+export function validateModelRubricPoints(rubric: Pick<Rubric, "criteria">) {
+  const total = rubric.criteria.reduce((sum, criterion) => sum + criterion.points, 0);
+  if (Math.abs(total - 100) > 0.01) {
+    throw new Error(`Rubric criteria must add up to 100 points. They total ${total}.`);
+  }
+}
+
 export const generatedFreeResponseSetSchema = z.object({
   questions: z.array(
     z.object({
@@ -424,10 +452,7 @@ export const generatedFreeResponseSetSchema = z.object({
       path: z.string().optional(),
       startLine: z.number().int().min(1).optional(),
       endLine: z.number().int().min(1).optional(),
-      rubric: z.object({
-        summary: z.string().min(1),
-        criteria: z.array(rubricCriterionSchema).min(1),
-      }),
+      rubric: modelWrittenRubricSchema,
     }),
   ),
 });
@@ -559,6 +584,15 @@ export type StoredFreeResponseQuestion = {
   sourceLocation?: SourceLocation;
   prompt: string;
   rubric: Rubric;
+  rubricSettings?: QuestionRubricSettings;
+};
+
+export type QuestionRubricSettings = {
+  mode: "manual" | "model";
+  manual?: FixedRubric;
+  model?: Rubric;
+  instructions: string;
+  manualNeedsReview?: boolean;
 };
 
 export type StoredMultipleChoiceQuestion = {
@@ -594,7 +628,7 @@ export type PublicFillQuestion = Omit<StoredFillQuestion, "blanks" | "warmup" | 
 
 export type PublicFreeResponseQuestion = Omit<
   StoredFreeResponseQuestion,
-  "rubric" | "warmup" | "blockName" | "description"
+  "rubric" | "rubricSettings" | "warmup" | "blockName" | "description"
 >;
 export type PublicMultipleChoiceQuestion = Omit<
   StoredMultipleChoiceQuestion,
@@ -887,7 +921,7 @@ export function sampleQuestions<T>(candidates: T[], count: number): T[] {
   return shuffled(candidates).slice(0, count);
 }
 
-function parseSegments(prompt: string, blankIds: Set<string>): QuestionSegment[] {
+export function parseSegments(prompt: string, blankIds: Set<string>): QuestionSegment[] {
   const segments: QuestionSegment[] = [];
   const pattern = /\{\{([^{}]+)\}\}/g;
   let cursor = 0;
@@ -1071,6 +1105,20 @@ export function withoutGeneratedFixedRubricAdditions(rubric: Rubric): Rubric {
 /** Joins a fixed-rubric question to its rubric summary; displays split on it to set the summary apart. */
 export const GRADING_SUMMARY_SEPARATOR = "\n\nHow your answer is graded: ";
 
+export function compileFixedRubric(rubric: FixedRubric): Rubric {
+  return {
+    summary: rubric.summary.trim() ? rubric.summary : "",
+    criteria: rubric.criteria.map((criterion) => ({
+      criterion: criterion.criterion,
+      points: criterion.points,
+      guidance: fixedCriterionGuidance(rubric, criterion),
+      allowedPoints: [...new Set(levelPoints(rubric, criterion.points))].sort((x, y) => x - y),
+    })),
+    fixed: true,
+    ...(rubric.gradingNote.trim() ? { gradingNote: rubric.gradingNote.trim() } : {}),
+  };
+}
+
 /**
  * Questions from a fixed-rubric card carry its summary when supplied and its fixed criteria.
  */
@@ -1090,16 +1138,11 @@ export function prepareFixedRubricQuestions(
     sourcePage: question.page,
     sourceLocation: locationOf(question),
     prompt: question.prompt.trim() + (summary ? GRADING_SUMMARY_SEPARATOR + summary : ""),
-    rubric: {
-      summary,
-      criteria: rubric.criteria.map((criterion) => ({
-        criterion: criterion.criterion,
-        points: criterion.points,
-        guidance: fixedCriterionGuidance(rubric, criterion),
-        allowedPoints: [...new Set(levelPoints(rubric, criterion.points))].sort((x, y) => x - y),
-      })),
-      fixed: true,
-      ...(rubric.gradingNote.trim() ? { gradingNote: rubric.gradingNote.trim() } : {}),
+    rubric: compileFixedRubric(rubric),
+    rubricSettings: {
+      mode: "manual",
+      manual: rubric,
+      instructions: block.type === "free_response" ? block.rubricPrompt : "",
     },
   }));
 }
@@ -1169,7 +1212,7 @@ export function isWarmup(question: StoredQuestion): boolean {
 
 export function toPublicQuestion(question: StoredQuestion): PublicQuestion {
   if (question.type === "free_response") {
-    const { rubric: _r, warmup: _w, blockName: _b, description: _d, ...publicQuestion } =
+    const { rubric: _r, rubricSettings: _settings, warmup: _w, blockName: _b, description: _d, ...publicQuestion } =
       question;
     return publicQuestion;
   }

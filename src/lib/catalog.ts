@@ -6,6 +6,7 @@ import { db } from "@/db";
 import { attemptAnswers, attempts, conferenceSubmissions, jobs, questionSets, studyTemplates } from "@/db/schema";
 import { readStoredAllowlist, serializeAllowlist } from "@/lib/allowlist";
 import { manuscriptPath } from "@/lib/manuscripts";
+import { questionRubricSettings, rubricCards } from "@/lib/question-rubric-settings";
 import { queueFileDeletions, queueJobFileDeletions, runFileCleanup } from "@/lib/account-deletion";
 import {
   isWarmup,
@@ -100,8 +101,10 @@ export async function getQuestionSetOverview(id: string, ownerUserId: string): P
     .where(eq(attempts.questionSetId, id))
     .get();
   const questions = JSON.parse(set.questionsJson) as StoredQuestion[];
+  const cards = rubricCards(set.configJson);
   return {
     id: set.id,
+    questionRevision: set.questionRevision,
     name: set.name?.trim() ?? "",
     label: questionSetLabel(set.name, set.paperName),
     paperName: set.paperName,
@@ -121,7 +124,11 @@ export async function getQuestionSetOverview(id: string, ownerUserId: string): P
       description: question.description?.trim() ?? "",
       warmup: isWarmup(question),
       question: question.type === "free_response"
-        ? { ...question, rubric: withoutGeneratedFixedRubricAdditions(question.rubric) }
+        ? {
+            ...question,
+            rubric: withoutGeneratedFixedRubricAdditions(question.rubric),
+            rubricSettings: questionRubricSettings(question, cards.get(question.blockId)),
+          }
         : question,
     })),
   };
@@ -305,35 +312,17 @@ export async function resetAttempt(id: string, ownerUserId: string): Promise<{
   answersCleared: number;
   overallTimeLimitSeconds: number | null;
 }> {
-  requireOwnedAttempt(id, ownerUserId);
-  const attempt = await db
-    .select({
-      questionSetId: attempts.questionSetId,
-      takerUserId: attempts.takerUserId,
-    })
-    .from(attempts)
-    .where(eq(attempts.id, id))
-    .get();
-  if (!attempt) throw new Error("Attempt not found.");
-
-  const set = await db
-    .select({ overallTimeLimitSeconds: questionSets.overallTimeLimitSeconds })
-    .from(questionSets)
-    .where(eq(questionSets.id, attempt.questionSetId))
-    .get();
-  if (!set) throw new Error("Question set not found.");
-
-  // Answers first. A half-finished reset then leaves an attempt whose grade still renders from
-  // `grading_json`, rather than an active attempt sitting on a locked answer row it cannot pass.
-  const cleared = await db
-    .delete(attemptAnswers)
-    .where(eq(attemptAnswers.attemptId, id))
-    .run();
-
-  await db
-    .update(attempts)
-    .set({
+  return db.transaction((tx) => {
+    const row = tx.select({ attempt: attempts, set: questionSets }).from(attempts)
+      .innerJoin(questionSets, eq(questionSets.id, attempts.questionSetId))
+      .where(and(eq(attempts.id, id), eq(questionSets.ownerUserId, ownerUserId))).get();
+    if (!row) throw new Error("Attempt not found.");
+    const { attempt, set } = row;
+    const cleared = tx.delete(attemptAnswers).where(eq(attemptAnswers.attemptId, id)).run();
+    const hadStarted = cleared.changes > 0 || attempt.activeQuestionStartedAt !== null || attempt.status !== "active";
+    tx.update(attempts).set({
       currentIndex: 0,
+      questionRevision: attempt.questionRevision ?? (hadStarted ? set.questionRevision : null),
       activeQuestionStartedAt: null,
       status: "active",
       score: null,
@@ -341,14 +330,9 @@ export async function resetAttempt(id: string, ownerUserId: string): Promise<{
       completedAt: null,
       linkEnabled: Boolean(attempt.takerUserId),
       overallTimeLimitSeconds: set.overallTimeLimitSeconds,
-    })
-    .where(eq(attempts.id, id))
-    .run();
-
-  return {
-    answersCleared: cleared.changes,
-    overallTimeLimitSeconds: set.overallTimeLimitSeconds,
-  };
+    }).where(eq(attempts.id, id)).run();
+    return { answersCleared: cleared.changes, overallTimeLimitSeconds: set.overallTimeLimitSeconds };
+  }, { behavior: "immediate" });
 }
 
 export async function listAttempts(ownerUserId: string): Promise<AttemptListEntry[]> {

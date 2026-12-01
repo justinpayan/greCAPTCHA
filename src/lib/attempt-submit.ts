@@ -77,25 +77,19 @@ function gradeDraft(question: StoredQuestion, answerJson: string | null) {
  * intentionally share this logic so entered work is treated identically at the bell.
  */
 export async function submitAttempt(attemptId: string, reason: SubmissionReason, cutoff = Date.now()) {
-  const quiz = await loadAttemptContext(attemptId);
-  if (quiz.attempt.status === "graded" && quiz.attempt.gradingJson) {
-    return {
-      result: hydrateAssessmentResult(
-        JSON.parse(quiz.attempt.gradingJson) as AssessmentResult,
-        {
-          takerUsername: quiz.attempt.takerUsername,
-          contributions: quiz.set.contributions,
-        },
-      ),
-    };
-  }
-  if (quiz.attempt.status !== "active") return { pendingEvaluation: true as const };
-
   const closedAt = new Date(cutoff);
-  const finalized = db.transaction((tx) => {
-    const current = tx.select().from(attempts)
-      .where(eq(attempts.id, attemptId)).get();
-    if (current?.status !== "active") return false;
+  const previous = db.transaction((tx) => {
+    const quiz = loadAttemptContext(attemptId);
+    const current = quiz.attempt;
+    if (current.status === "graded" && current.gradingJson) {
+      return {
+        result: hydrateAssessmentResult(JSON.parse(current.gradingJson) as AssessmentResult, {
+          takerUsername: current.takerUsername,
+          contributions: quiz.set.contributions,
+        }),
+      };
+    }
+    if (current.status !== "active") return { pendingEvaluation: true as const };
     const existing = tx
       .select()
       .from(attemptAnswers)
@@ -163,14 +157,14 @@ export async function submitAttempt(attemptId: string, reason: SubmissionReason,
       .update(attempts)
       .set({
         status: "submitted",
+        questionRevision: current.questionRevision ?? quiz.set.questionRevision,
         completedAt: closedAt.toISOString(),
         activeQuestionStartedAt: null,
       })
       .where(eq(attempts.id, attemptId))
       .run();
-    return true;
   }, { behavior: "immediate" });
-  if (!finalized) return { pendingEvaluation: true as const };
+  if (previous) return previous;
   backupInBackground("assessment-submitted");
   const { enqueueAutomaticGrading } = await import("@/lib/jobs");
   return enqueueAutomaticGrading(attemptId);

@@ -2,7 +2,7 @@ import "server-only";
 
 import { and, eq, isNotNull } from "drizzle-orm";
 import { db } from "@/db";
-import { attempts, conferenceSubmissions } from "@/db/schema";
+import { attempts, conferenceSubmissions, questionSets } from "@/db/schema";
 import { submitAttempt } from "@/lib/attempt-submit";
 import { proctoringCutoff } from "@/lib/proctoring-clock";
 
@@ -16,6 +16,12 @@ export async function updateProctoring(attemptId: string, action?: "setup" | "co
     const setupEndsAt = row.setupEndsAt ?? (action === "setup" ? now + 300_000 : null);
     const start = row.examStartedAt ?? (setupEndsAt !== null &&
       (action === "continue" || setupEndsAt <= now) ? Math.min(now, setupEndsAt) : null);
+    if (start !== null && attempt.questionRevision === null) {
+      const set = tx.select({ questionRevision: questionSets.questionRevision }).from(questionSets)
+        .where(eq(questionSets.id, attempt.questionSetId)).get();
+      if (set) tx.update(attempts).set({ questionRevision: set.questionRevision })
+        .where(eq(attempts.id, attemptId)).run();
+    }
     const last = row.lastCheckInAt ?? start;
     let recoveredOutages = row.recoveredOutages;
     let disqualification = row.disqualification;

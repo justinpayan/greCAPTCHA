@@ -2047,7 +2047,14 @@ export function ResearchCaptcha({
   if (setOverview) {
     return (
       <SetOverview
+        key={setOverview.id}
         overview={setOverview}
+        onQuestionsSaved={(updated) => {
+          setSetOverview((current) => current?.id === updated.id
+            ? { ...current, items: updated.items, questionRevision: updated.questionRevision }
+            : current);
+          void refreshCatalog();
+        }}
         onSaved={({ name, overallTimeLimitSeconds, takerAllowlist }) => {
           // Keep the open page and the list behind it in step without a refetch of either.
           setSetOverview((current) =>

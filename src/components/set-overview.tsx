@@ -4,6 +4,7 @@ import { useState } from "react";
 
 import { Brand } from "@/components/brand";
 import { PrintableQuestionSet } from "@/components/printable-question-set";
+import { QuestionSetEditor } from "@/components/question-set-editor";
 import { TakerAllowlistField } from "@/components/taker-allowlist-field";
 import { WorkflowTag } from "@/components/workflow-tag";
 import { MathText } from "@/components/quiz/math-text";
@@ -148,6 +149,7 @@ function limitToMinutes(seconds: number | null) {
 export function SetOverview({
   overview,
   onSaved,
+  onQuestionsSaved,
   onBack,
 }: {
   overview: QuestionSetOverview;
@@ -156,6 +158,7 @@ export function SetOverview({
     overallTimeLimitSeconds: number | null;
     takerAllowlist: string[] | null;
   }) => void;
+  onQuestionsSaved: (overview: QuestionSetOverview) => void;
   onBack: () => void;
 }) {
   const [name, setName] = useState(overview.name);
@@ -166,6 +169,7 @@ export function SetOverview({
   const [error, setError] = useState("");
   const [downloading, setDownloading] = useState<"questions" | "key" | null>(null);
   const [downloadError, setDownloadError] = useState("");
+  const [editingQuestions, setEditingQuestions] = useState(false);
 
   async function downloadSet(withKey: boolean) {
     setDownloadError("");
@@ -379,12 +383,27 @@ export function SetOverview({
         </span>
       </div>
 
+      {editingQuestions ? (
+        <QuestionSetEditor
+          overview={overview}
+          onCancel={() => setEditingQuestions(false)}
+          onSaved={(updated) => {
+            onQuestionsSaved(updated);
+            setEditingQuestions(false);
+            setStatus("Test saved.");
+          }}
+        />
+      ) : <>
       <div className="list-toolbar">
         <span className="hint">
           {overview.items.length} {overview.items.length === 1 ? "item" : "items"}
           {expanded.size > 0 && ` · ${expanded.size} expanded`}
         </span>
         <div className="list-toolbar-actions">
+          <button className="primary" type="button" disabled={overview.items.length === 0}
+            onClick={() => { setStatus(""); setEditingQuestions(true); }}>
+            Edit test
+          </button>
           <button
             className="secondary"
             type="button"
@@ -448,6 +467,7 @@ export function SetOverview({
           );
         })}
       </section>
+      </>}
 
       {error && (
         <p className="error" role="alert">

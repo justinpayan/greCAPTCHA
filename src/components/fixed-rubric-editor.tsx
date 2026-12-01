@@ -67,10 +67,12 @@ export function FixedRubricEditor({
   id,
   rubric,
   onChange,
+  summaryPlaceholder = "Shown to the participant with every question from this card, so they know how their answer is graded.",
 }: {
   id: string;
   rubric: FixedRubric;
   onChange: (rubric: FixedRubric) => void;
+  summaryPlaceholder?: string;
 }) {
   const total = rubric.criteria.reduce((sum, criterion) => sum + criterion.points, 0);
   const problems = fixedRubricProblems(rubric);
@@ -155,7 +157,7 @@ export function FixedRubricEditor({
           id={`${id}-summary`}
           rows={3}
           value={rubric.summary}
-          placeholder="Shown to the participant with every question from this card, so they know how their answer is graded."
+          placeholder={summaryPlaceholder}
           onChange={(event) => onChange({ ...rubric, summary: event.target.value })}
         />
       </div>

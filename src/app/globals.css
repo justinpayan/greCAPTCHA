@@ -1836,6 +1836,34 @@ details.seb-payment-settings {
   padding: 18px 20px;
 }
 
+.question-edit-fields {
+  display: grid;
+  gap: 12px;
+  min-inline-size: 0;
+}
+
+.question-edit-fields fieldset {
+  min-inline-size: 0;
+  margin: 12px 0 0;
+}
+
+.question-edit-grow {
+  flex: 1 1 14rem;
+}
+
+.question-edit-preview {
+  margin-block-start: 8px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.question-edit-excerpt {
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* The grading report's one summary card: the attempt's status and action, then the tested
    material and any examinee feedback, each set off by a divider. */
 .report-card {
