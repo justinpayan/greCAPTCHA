@@ -25,6 +25,7 @@ import {
 } from "@/lib/openrouter-browser-key";
 
 import { FixedRubricEditor, starterFixedRubric } from "@/components/fixed-rubric-editor";
+import { AttemptJsonExport } from "@/components/attempt-transfer";
 import { CodebaseField } from "@/components/codebase-field";
 import {
   createDefaultCodeBlocks,
@@ -35,6 +36,7 @@ import { ManuscriptField } from "@/components/manuscript-field";
 import { ProfessorOpenRouterPanel } from "@/components/professor-openrouter-panel";
 import { ToastStack, type ToastItem } from "@/components/toast-stack";
 import { SetOverview } from "@/components/set-overview";
+import { TemplateTransfer } from "@/components/template-transfer";
 import { MaterialTag } from "@/components/material-tag";
 import { WorkflowTag } from "@/components/workflow-tag";
 import {
@@ -56,6 +58,7 @@ import {
   DEFAULT_MULTIPLE_CHOICE_PROMPT,
   activeFixedRubric,
   fixedRubricProblems,
+  isFreeResponseBlock,
   isInvitationTemplate,
   endpointOf,
   materialKindOf,
@@ -415,6 +418,7 @@ const BLOCK_LABELS: Record<QuestionBlockConfig["type"], string> = {
   fill_blank: "Fill in the blank",
   multiple_choice: "Multiple choice",
   free_response: "Free response",
+  fixed_free_response: "Fixed free-response",
 };
 
 function newBlock(type: QuestionBlockConfig["type"]): QuestionBlockConfig {
@@ -441,6 +445,18 @@ function newBlock(type: QuestionBlockConfig["type"]): QuestionBlockConfig {
       optionsPerQuestion: 4,
       warmup: false,
       prompt: DEFAULT_MULTIPLE_CHOICE_PROMPT,
+    };
+  }
+  if (type === "fixed_free_response") {
+    return {
+      id,
+      type,
+      name: "",
+      count: 1,
+      candidatePoolSize: 1,
+      warmup: false,
+      prompt: "",
+      rubricPrompt: DEFAULT_FREE_RESPONSE_RUBRIC_PROMPT,
     };
   }
   return {
@@ -910,6 +926,20 @@ export function ResearchCaptcha({
       setMyAssessments(mineResult.value.attempts as AttemptListEntry[]);
     }
   }, [canAdministerTests]);
+
+  const onAttemptImported = useCallback((questionSetId: string) => {
+    setExpandedTestIds((current) => new Set([...current, questionSetId]));
+    void refreshCatalog();
+    void fetch(`/api/question-sets/${encodeURIComponent(questionSetId)}`)
+      .then(async (response) => {
+        if (!response.ok) return;
+        const { overview } = await response.json() as { overview: QuestionSetOverview };
+        setSetOverview((current) => current?.id === questionSetId
+          ? { ...current, attemptCount: overview.attemptCount }
+          : current);
+      })
+      .catch(() => undefined);
+  }, [refreshCatalog]);
 
   // Reload the lists whenever a browsing tab is opened, so a set generated moments ago and
   // an attempt just answered on this laptop both appear without a page refresh.
@@ -2019,6 +2049,7 @@ export function ResearchCaptcha({
     return (
       <ResultView
         result={result}
+        allowAttemptExport={canAdministerTests}
         submittedFeedback={
           outline?.attemptId === result.attemptId ? outline.examineeFeedback : null
         }
@@ -2040,6 +2071,7 @@ export function ResearchCaptcha({
       <QuizWorkspace
         key={attempt.attemptId}
         initialAttempt={attempt}
+        allowAttemptExport={canAdministerTests}
         onBack={exitToDashboard}
       />
     );
@@ -2055,6 +2087,7 @@ export function ResearchCaptcha({
             : current);
           void refreshCatalog();
         }}
+        onImported={onAttemptImported}
         onSaved={({ name, overallTimeLimitSeconds, takerAllowlist }) => {
           // Keep the open page and the list behind it in step without a refetch of either.
           setSetOverview((current) =>
@@ -2521,6 +2554,13 @@ export function ResearchCaptcha({
               </button>
             </div>
           </div>
+          <TemplateTransfer
+            selectedTemplateId={templateId}
+            onImported={(saved) => {
+              setTemplates((current) => [saved, ...current.filter((template) => template.id !== saved.id)]);
+              setTemplateStatus(`Imported “${saved.name}”.`);
+            }}
+          />
         </section>
       )}
 
@@ -2826,7 +2866,7 @@ export function ResearchCaptcha({
                                     <strong>
                                       {entry.takerUsername
                                         ? `Attempt by ${entry.takerUsername}`
-                                        : "Creator attempt"}
+                                        : entry.imported ? "Imported attempt" : "Creator attempt"}
                                     </strong>
                                     <span className="pill">
                                       {entry.status === "graded"
@@ -2855,11 +2895,12 @@ export function ResearchCaptcha({
                                     {entry.status === "graded"
                                       ? "View report"
                                       : entry.status === "submitted"
-                                        ? "Evaluate"
+                                        ? entry.imported ? "Review attempt" : "Evaluate"
                                         : entry.answeredCount
                                           ? "Resume"
                                           : "Open"}
                                   </button>
+                                  <AttemptJsonExport attemptId={entry.id} />
                                   {/* An invitation generates a separate question set for each
                                       taker, so its overview (and print) belongs to the attempt;
                                       a shared set has its Overview button on the test itself. */}
@@ -2876,15 +2917,17 @@ export function ResearchCaptcha({
                                       Overview
                                     </button>
                                   )}
-                                  <button
-                                    className="secondary"
-                                    type="button"
-                                    disabled={resettingId === entry.id}
-                                    title="Clear this attempt's answers and run it again from the start. The question order is kept."
-                                    onClick={() => void resetAttemptRow(entry)}
-                                  >
-                                    {resettingId === entry.id ? "Resetting…" : "Reset"}
-                                  </button>
+                                  {!entry.imported && (
+                                    <button
+                                      className="secondary"
+                                      type="button"
+                                      disabled={resettingId === entry.id}
+                                      title="Clear this attempt's answers and run it again from the start. The question order is kept."
+                                      onClick={() => void resetAttemptRow(entry)}
+                                    >
+                                      {resettingId === entry.id ? "Resetting…" : "Reset"}
+                                    </button>
+                                  )}
                                   <button
                                     className="secondary danger"
                                     type="button"
@@ -2917,6 +2960,14 @@ export function ResearchCaptcha({
           autoComplete="off"
           onSubmit={(event) => {
             const config = currentConfig;
+            const blankQuestion = config.blocks.findIndex(
+              (block) => block.type === "fixed_free_response" && !block.prompt.trim(),
+            );
+            if (blankQuestion >= 0) {
+              event.preventDefault();
+              const label = config.blocks[blankQuestion].name.trim() || `family ${blankQuestion + 1}`;
+              return setError(`Enter question text for ${label}.`);
+            }
             // Said here by name rather than left to the server, which refuses it less helpfully.
             const unfinished = config.blocks.find(
               (block) => {
@@ -3190,7 +3241,6 @@ export function ResearchCaptcha({
               <div className="section-heading section-heading-stacked">
                 <div>
                   <span className="field-label">Question families</span>
-                  <p className="hint">Each card will make one generation request.</p>
                 </div>
                 <div className="add-buttons">
                   <button
@@ -3218,6 +3268,14 @@ export function ResearchCaptcha({
                   >
                     <span className="type-dot" aria-hidden="true" />
                     Add free-response
+                  </button>
+                  <button
+                    className="secondary type-fixed_free_response"
+                    type="button"
+                    onClick={() => setBlocks((current) => [...current, newBlock("fixed_free_response")])}
+                  >
+                    <span className="type-dot" aria-hidden="true" />
+                    Add fixed free-response
                   </button>
                   <button
                     className="secondary danger"
@@ -3305,97 +3363,101 @@ export function ResearchCaptcha({
                             }
                           />
                         </div>
-                        <div className="field">
-                          <label htmlFor={`${block.id}-count`}>Number of questions</label>
-                          <input
-                            className="control"
-                            id={`${block.id}-count`}
-                            type="number"
-                            min={1}
-                            max={30}
-                            value={countDrafts[block.id] ?? String(block.count)}
-                            onChange={(event) => {
-                              const raw = event.target.value;
-                              if (raw === "") {
-                                setCountDrafts((current) => ({ ...current, [block.id]: "" }));
-                                return;
-                              }
-                              const next = Number(raw);
-                              if (!Number.isInteger(next) || next < 1 || next > 30) {
-                                setCountDrafts((current) => ({ ...current, [block.id]: raw }));
-                                return;
-                              }
-                              setCountDrafts((current) => {
-                                if (!(block.id in current)) return current;
-                                const { [block.id]: _removed, ...rest } = current;
-                                return rest;
-                              });
-                              setPoolSizeDrafts((current) => {
-                                if (!(block.id in current)) return current;
-                                const { [block.id]: _removed, ...rest } = current;
-                                return rest;
-                              });
-                              updateBlock(block.id, {
-                                count: next,
-                                candidatePoolSize: Math.max(block.candidatePoolSize, next),
-                              });
-                            }}
-                            onBlur={() => {
-                              setCountDrafts((current) => {
-                                if (!(block.id in current)) return current;
-                                const { [block.id]: _removed, ...rest } = current;
-                                return rest;
-                              });
-                            }}
-                          />
-                        </div>
-                        <div className="field">
-                          <label htmlFor={`${block.id}-candidate-pool`}>
-                            Candidate pool size
-                            <FieldHint text="The model generates this many candidate questions, then randomly selects the configured number of questions above. A larger pool costs more to generate." />
-                          </label>
-                          <input
-                            className="control"
-                            id={`${block.id}-candidate-pool`}
-                            type="number"
-                            min={block.count}
-                            step={1}
-                            value={
-                              poolSizeDrafts[block.id] ?? String(block.candidatePoolSize)
-                            }
-                            onChange={(event) => {
-                              const raw = event.target.value;
-                              if (raw === "") {
-                                setPoolSizeDrafts((current) => ({
-                                  ...current,
-                                  [block.id]: "",
-                                }));
-                                return;
-                              }
-                              const next = Number(raw);
-                              if (!Number.isInteger(next) || next < block.count) {
-                                setPoolSizeDrafts((current) => ({
-                                  ...current,
-                                  [block.id]: raw,
-                                }));
-                                return;
-                              }
-                              setPoolSizeDrafts((current) => {
-                                if (!(block.id in current)) return current;
-                                const { [block.id]: _removed, ...rest } = current;
-                                return rest;
-                              });
-                              updateBlock(block.id, { candidatePoolSize: next });
-                            }}
-                            onBlur={() => {
-                              setPoolSizeDrafts((current) => {
-                                if (!(block.id in current)) return current;
-                                const { [block.id]: _removed, ...rest } = current;
-                                return rest;
-                              });
-                            }}
-                          />
-                        </div>
+                        {block.type !== "fixed_free_response" && (
+                          <>
+                            <div className="field">
+                              <label htmlFor={`${block.id}-count`}>Number of questions</label>
+                              <input
+                                className="control"
+                                id={`${block.id}-count`}
+                                type="number"
+                                min={1}
+                                max={30}
+                                value={countDrafts[block.id] ?? String(block.count)}
+                                onChange={(event) => {
+                                  const raw = event.target.value;
+                                  if (raw === "") {
+                                    setCountDrafts((current) => ({ ...current, [block.id]: "" }));
+                                    return;
+                                  }
+                                  const next = Number(raw);
+                                  if (!Number.isInteger(next) || next < 1 || next > 30) {
+                                    setCountDrafts((current) => ({ ...current, [block.id]: raw }));
+                                    return;
+                                  }
+                                  setCountDrafts((current) => {
+                                    if (!(block.id in current)) return current;
+                                    const { [block.id]: _removed, ...rest } = current;
+                                    return rest;
+                                  });
+                                  setPoolSizeDrafts((current) => {
+                                    if (!(block.id in current)) return current;
+                                    const { [block.id]: _removed, ...rest } = current;
+                                    return rest;
+                                  });
+                                  updateBlock(block.id, {
+                                    count: next,
+                                    candidatePoolSize: Math.max(block.candidatePoolSize, next),
+                                  });
+                                }}
+                                onBlur={() => {
+                                  setCountDrafts((current) => {
+                                    if (!(block.id in current)) return current;
+                                    const { [block.id]: _removed, ...rest } = current;
+                                    return rest;
+                                  });
+                                }}
+                              />
+                            </div>
+                            <div className="field">
+                              <label htmlFor={`${block.id}-candidate-pool`}>
+                                Candidate pool size
+                                <FieldHint text="The model generates this many candidate questions, then randomly selects the configured number of questions above. A larger pool costs more to generate." />
+                              </label>
+                              <input
+                                className="control"
+                                id={`${block.id}-candidate-pool`}
+                                type="number"
+                                min={block.count}
+                                step={1}
+                                value={
+                                  poolSizeDrafts[block.id] ?? String(block.candidatePoolSize)
+                                }
+                                onChange={(event) => {
+                                  const raw = event.target.value;
+                                  if (raw === "") {
+                                    setPoolSizeDrafts((current) => ({
+                                      ...current,
+                                      [block.id]: "",
+                                    }));
+                                    return;
+                                  }
+                                  const next = Number(raw);
+                                  if (!Number.isInteger(next) || next < block.count) {
+                                    setPoolSizeDrafts((current) => ({
+                                      ...current,
+                                      [block.id]: raw,
+                                    }));
+                                    return;
+                                  }
+                                  setPoolSizeDrafts((current) => {
+                                    if (!(block.id in current)) return current;
+                                    const { [block.id]: _removed, ...rest } = current;
+                                    return rest;
+                                  });
+                                  updateBlock(block.id, { candidatePoolSize: next });
+                                }}
+                                onBlur={() => {
+                                  setPoolSizeDrafts((current) => {
+                                    if (!(block.id in current)) return current;
+                                    const { [block.id]: _removed, ...rest } = current;
+                                    return rest;
+                                  });
+                                }}
+                              />
+                            </div>
+                          </>
+                        )}
                         {block.type === "fill_blank" && (
                           <div className="field">
                             <label htmlFor={`${block.id}-distractors`}>
@@ -3451,18 +3513,19 @@ export function ResearchCaptcha({
                             order they are sent; other types have answer keys, not rubrics. */}
                         <div className="field full">
                           <label htmlFor={`${block.id}-prompt`}>
-                            Question generation prompt
+                            {block.type === "fixed_free_response" ? "Question text" : "Question generation prompt"}
                           </label>
                           <textarea
                             className="control prompt-control"
                             id={`${block.id}-prompt`}
+                            maxLength={20_000}
                             value={block.prompt}
                             onChange={(event) =>
                               updateBlock(block.id, { prompt: event.target.value })
                             }
                           />
                         </div>
-                        {block.type === "free_response" && (
+                        {isFreeResponseBlock(block) && (
                           <div className="field full fixed-rubric">
                             <div className="fixed-rubric-head">
                               <span className="field-label field-label-row">
@@ -3511,7 +3574,11 @@ export function ResearchCaptcha({
                               <div className="field">
                                 <label htmlFor={`${block.id}-rubric-prompt`}>
                                   Rubric generation prompt
-                                  <FieldHint text="Sent to the model right after the question generation prompt, in the same request. Leave blank to put all instructions in the question prompt." />
+                                  <FieldHint
+                                    text={block.type === "fixed_free_response"
+                                      ? "Sent with the question text when the model writes its rubric."
+                                      : "Sent to the model right after the question generation prompt, in the same request. Leave blank to put all instructions in the question prompt."}
+                                  />
                                 </label>
                                 <textarea
                                   className="control prompt-control"

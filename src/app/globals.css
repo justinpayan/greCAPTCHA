@@ -813,6 +813,16 @@ textarea.control {
   padding-top: 26px;
 }
 
+.template-transfer {
+  display: grid;
+  gap: 12px;
+  margin-top: 16px;
+}
+
+.template-transfer .template-buttons {
+  padding-top: 0;
+}
+
 /* The generation wait notice: same voice as a template status, but it needs to read as ongoing
    rather than done, so it keeps the amber of an unfinished state. */
 .generation-status {
@@ -1864,6 +1874,16 @@ details.seb-payment-settings {
   white-space: nowrap;
 }
 
+.attempt-import {
+  display: grid;
+  justify-items: start;
+  gap: 14px;
+}
+
+.attempt-import > form {
+  width: 100%;
+}
+
 /* The grading report's one summary card: the attempt's status and action, then the tested
    material and any examinee feedback, each set off by a divider. */
 .report-card {
@@ -2522,6 +2542,10 @@ details.seb-payment-settings {
   width: min(100%, var(--short-control-width));
 }
 
+.fixed-question-text {
+  white-space: pre-wrap;
+}
+
 /* How a fixed-rubric question is graded: its own line, a clear gap below the question. */
 .grading-summary {
   display: block;
@@ -2885,7 +2909,8 @@ textarea.prompt-control {
   --type-accent: #4459a8;
 }
 
-.type-free_response {
+.type-free_response,
+.type-fixed_free_response {
   --type-ink: #7a4a11;
   --type-soft: #fbf0db;
   --type-line: #e2c68f;
@@ -3197,7 +3222,9 @@ button.option.selected {
 /* Back to dashboard, after the whole review. */
 .result-navigation {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
+  gap: 12px;
   margin-top: 24px;
 }
 

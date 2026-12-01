@@ -1,3 +1,5 @@
+import { downloadAttachment } from "@/lib/download-attachment";
+
 type QuestionPdfDownload =
   | { format: "zip"; ids: string[] }
   | { format: "pdf"; ids: [string]; withKey: boolean };
@@ -13,19 +15,5 @@ export async function downloadQuestionPdfs(selection: QuestionPdfDownload) {
     throw new Error(payload?.error ?? "Unable to prepare the question PDFs.");
   }
 
-  const encodedFilename = response.headers
-    .get("Content-Disposition")
-    ?.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
-  if (!encodedFilename) throw new Error("Unable to prepare the question PDFs.");
-
-  const filename = decodeURIComponent(encodedFilename);
-  const url = URL.createObjectURL(await response.blob());
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  // Let the browser take ownership of the download before releasing the object URL.
-  setTimeout(() => URL.revokeObjectURL(url), 1_000);
+  await downloadAttachment(response, "Unable to prepare the question PDFs.");
 }

@@ -16,7 +16,7 @@ export function rubricCards(configJson: string): Map<string, RubricCard> {
   }
   if (!Array.isArray(value)) return new Map();
   return new Map(value.filter((card): card is RubricCard =>
-    card?.type === "free_response" && typeof card.id === "string",
+    (card?.type === "free_response" || card?.type === "fixed_free_response") && typeof card.id === "string",
   ).map((card) => [card.id, card]));
 }
 

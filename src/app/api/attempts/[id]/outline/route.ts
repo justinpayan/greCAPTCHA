@@ -52,6 +52,10 @@ export async function POST(
     await requireAttemptOwner(id, user.id);
     await enforceRateLimit(request, "evaluation", user.id, 20, 60 * 60);
     const outline = await getAttemptOutline(id);
+    if (outline.imported && !outline.graded) {
+      return NextResponse.json({ error: "Use the Grade action for imported attempts." }, { status: 409 });
+    }
+    if (outline.imported) return NextResponse.json(await enqueueGradingJob(id, { credentialOwnerUserId: user.id }));
     const proctored = proctoredAttempt(id);
     if (proctored?.apiKeyPayer === "taker" && outline.status !== "graded") {
       if (outline.status !== "submitted") throw new Error("Finish the assessment before grading it.");

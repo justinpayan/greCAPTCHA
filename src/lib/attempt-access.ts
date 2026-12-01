@@ -100,6 +100,7 @@ export async function requireOpenAttempt(
       takerUserId: attempts.takerUserId,
       currentIndex: attempts.currentIndex,
       takerUsername: attempts.takerUsername,
+      imported: attempts.imported,
     })
     .from(attempts)
     .innerJoin(questionSets, eq(questionSets.id, attempts.questionSetId))
@@ -108,7 +109,7 @@ export async function requireOpenAttempt(
   if (!attempt) throw new Error("Attempt not found.");
   if (attempt.ownerUserId === user.id) {
     await requireTestAdministrator();
-    if (options.claim && !attempt.takerUserId && !attempt.takerUsername) {
+    if (options.claim && !attempt.imported && !attempt.takerUserId && !attempt.takerUsername) {
       await db
         .update(attempts)
         .set({ takerUserId: user.id, takerUsername: user.username })
@@ -117,6 +118,7 @@ export async function requireOpenAttempt(
     }
     return;
   }
+  if (attempt.imported) throw new AttemptClosedError(false);
   // A taker keeps access so they can finish and return later from Tests I've Taken for results.
   if (attempt.takerUserId === user.id) return;
   if (

@@ -127,7 +127,7 @@ export function GradedFreeResponse({ review }: { review: FreeResponseReview }) {
   return (
     <div className="free-review">
       <h3>
-        <QuestionPrompt text={review.prompt} />
+        <QuestionPrompt text={review.prompt} fixedPrompt={review.fixedPrompt} />
       </h3>
       <div>
         <span className="review-label">Your response</span>

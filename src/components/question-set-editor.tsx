@@ -15,7 +15,12 @@ type RubricDraft = Omit<Rubric, "criteria"> & {
   criteria: Array<Omit<Rubric["criteria"][number], "allowedPoints"> & { allowedScores: string }>;
 };
 type RubricSettingsDraft = Omit<QuestionRubricSettings, "model"> & { model?: RubricDraft; manualReviewed?: boolean };
-type FreeResponseDraft = { type: "free_response"; prompt: string; rubricSettings: RubricSettingsDraft };
+type FreeResponseDraft = {
+  type: "free_response";
+  prompt: string;
+  structuredPrompt: boolean;
+  rubricSettings: RubricSettingsDraft;
+};
 type QuestionDraft = Exclude<QuestionChanges, FreeResponseEdit> | FreeResponseDraft;
 
 function modelDraftFor(rubric: Rubric): RubricDraft {
@@ -46,10 +51,11 @@ function draftFor(question: StoredQuestion): QuestionDraft {
   const settings = question.rubricSettings ?? (question.rubric.fixed
     ? { mode: "manual" as const, manual: manualTableFromRubric(question.rubric), instructions: "", manualNeedsReview: true }
     : { mode: "model" as const, model: question.rubric, instructions: "" });
-  const separator = question.rubric.fixed ? question.prompt.lastIndexOf(GRADING_SUMMARY_SEPARATOR) : -1;
+  const separator = question.rubric.fixed && !question.fixedPrompt ? question.prompt.lastIndexOf(GRADING_SUMMARY_SEPARATOR) : -1;
   return {
     type: question.type,
     prompt: separator < 0 ? question.prompt : question.prompt.slice(0, separator),
+    structuredPrompt: Boolean(question.fixedPrompt),
     rubricSettings: { ...settings, model: settings.model && modelDraftFor(settings.model) },
   };
 }
@@ -58,7 +64,8 @@ function changesFor(draft: QuestionDraft, index: number): QuestionChanges {
   if (draft.type !== "free_response") return draft;
   const { model, manualNeedsReview: _needsReview, ...settings } = draft.rubricSettings;
   return {
-    ...draft,
+    type: draft.type,
+    prompt: draft.prompt,
     rubricSettings: {
       ...settings,
       model: model && { ...model, criteria: model.criteria.map(({ allowedScores, ...criterion }) => {
@@ -209,7 +216,8 @@ function QuestionFields({ draft, onChange, onGenerate, generating }: {
   const rubricId = useId();
   const settings = draft.type === "free_response" ? draft.rubricSettings : null;
   const manualSummary = settings?.mode === "manual" ? settings.manual?.summary : undefined;
-  const printedPrompt = manualSummary?.trim() ? draft.prompt + GRADING_SUMMARY_SEPARATOR + manualSummary : draft.prompt;
+  const structured = draft.type === "free_response" && draft.structuredPrompt;
+  const printedPrompt = !structured && manualSummary?.trim() ? draft.prompt + GRADING_SUMMARY_SEPARATOR + manualSummary : draft.prompt;
   return (
     <div className="question-edit-fields">
       <TextField label="Question text" value={draft.prompt} onChange={(prompt) => onChange({ ...draft, prompt })} />
@@ -222,7 +230,7 @@ function QuestionFields({ draft, onChange, onGenerate, generating }: {
               /^\{\{/.test(part) ? <strong key={index}>[Blank {part.slice(2, -2).trim()}]</strong>
                 : <MathText key={index} text={part} />
             ))
-          ) : <QuestionPrompt text={printedPrompt} />}
+          ) : <QuestionPrompt text={printedPrompt} fixedPrompt={structured ? { gradingSummary: manualSummary } : undefined} />}
         </div>
       </details>
       {draft.type === "multiple_choice" && (

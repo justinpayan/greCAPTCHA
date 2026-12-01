@@ -6,20 +6,8 @@ import { MathText } from "@/components/quiz/math-text";
 import { QuestionPrompt } from "@/components/quiz/question-prompt";
 import { paginateForPrint } from "@/lib/print-layout";
 import { questionPdfSourceName } from "@/lib/question-pdf-filenames";
+import { printBlankNumbers, printChoiceLabel } from "@/lib/printed-question-labels";
 import type { QuestionSetOverview, QuestionSetOverviewItem, StoredQuestion } from "@/lib/quiz";
-
-const OPTION_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-
-/** Blank numbers in the order they appear in the sentence, so the key can refer to them. */
-function blankNumbers(question: Extract<StoredQuestion, { type: "fill_blank" }>) {
-  const numbers = new Map<string, number>();
-  for (const segment of question.segments) {
-    if (segment.type === "blank" && !numbers.has(segment.blankId)) {
-      numbers.set(segment.blankId, numbers.size + 1);
-    }
-  }
-  return numbers;
-}
 
 function PrintedQuestion({
   item,
@@ -48,7 +36,7 @@ function PrintedQuestion({
                 className={withKey && option.id === question.correctOptionId ? "correct" : ""}
               >
                 <span className="print-option-mark" aria-hidden="true" />
-                <span className="print-option-letter">{OPTION_LETTERS[index] ?? index + 1}.</span>
+                <span className="print-option-letter">{printChoiceLabel(index)}.</span>
                 <span>
                   <MathText text={option.label} />
                 </span>
@@ -59,9 +47,7 @@ function PrintedQuestion({
             <div className="print-key">
               <strong>
                 Answer:{" "}
-                {OPTION_LETTERS[
-                  question.options.findIndex((option) => option.id === question.correctOptionId)
-                ] ?? "?"}
+                {printChoiceLabel(question.options.findIndex((option) => option.id === question.correctOptionId))}
               </strong>{" "}
               <MathText text={question.rationale} />
             </div>
@@ -74,7 +60,7 @@ function PrintedQuestion({
       {question.type === "free_response" && (
         <>
           <p className="print-prompt">
-            <QuestionPrompt text={question.prompt} />
+            <QuestionPrompt text={question.prompt} fixedPrompt={question.fixedPrompt} />
           </p>
           {withKey ? (
             <div className="print-key">
@@ -119,11 +105,11 @@ function PrintedFill({
   question: Extract<StoredQuestion, { type: "fill_blank" }>;
   withKey: boolean;
 }) {
-  const numbers = blankNumbers(question);
+  const numbers = printBlankNumbers(question);
   const answers = new Map(question.blanks.map((blank) => [blank.id, blank.answer]));
   // Lettered so a taker writes a letter on each answer line rather than copying the phrase.
   const letterFor = new Map(
-    question.choices.map((choice, index) => [choice.id, OPTION_LETTERS[index] ?? String(index + 1)]),
+    question.choices.map((choice, index) => [choice.id, printChoiceLabel(index)]),
   );
   const answerLetter = new Map(
     question.blanks.map((blank) => [blank.id, letterFor.get(blank.correctChoiceId) ?? "?"]),

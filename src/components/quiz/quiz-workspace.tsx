@@ -10,14 +10,16 @@ import {
   useSensors,
   type DragEndEvent,
 } from "@dnd-kit/core";
-import { CSSProperties, useEffect, useMemo, useRef, useState } from "react";
+import { CSSProperties, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 
 import { AdministratorContact } from "@/components/quiz/administrator-contact";
+import { AttemptJsonExport } from "@/components/attempt-transfer";
 import { Brand } from "@/components/brand";
 import { CostEstimateNotice, useGradingCostEstimate } from "@/components/cost-estimate-notice";
 import { GradedFreeResponse } from "@/components/quiz/graded-response";
 import { MathText } from "@/components/quiz/math-text";
 import { QuestionPrompt } from "@/components/quiz/question-prompt";
+import { RegradeAttemptButton } from "@/components/quiz/regrade-attempt-button";
 import { OpenRouterKeyPanel } from "@/components/openrouter-key-panel";
 import { PdfAssessmentSplit } from "@/components/quiz/pdf-assessment-split";
 import {
@@ -266,27 +268,30 @@ function ReviewTiming({
   timing: QuestionTiming & { skipped?: boolean; timedOut?: boolean };
 }) {
   // "Answered in 4s" would misdescribe a question the participant declined or never reached.
-  const parts = [
-    timing.timedOut
-      ? timing.durationMs
-        ? `Open for ${formatDuration(timing.durationMs)} when time ran out`
-        : "Not reached before time ran out"
-      : timing.skipped
-        ? `Skipped after ${formatDuration(timing.durationMs)}`
-        : `Answered in ${formatDuration(timing.durationMs)}`,
-  ];
-  if (timing.firstInteractionMs !== null) {
+  const parts: string[] = [];
+  if (timing.timedOut) {
+    parts.push(timing.durationMs
+      ? `Open for ${formatDuration(timing.durationMs)} when time ran out`
+      : timing.durationMs === 0 ? "Not reached before time ran out" : "Timed out");
+  } else if (timing.skipped) {
+    parts.push(timing.durationMs == null ? "Skipped" : `Skipped after ${formatDuration(timing.durationMs)}`);
+  } else if (timing.durationMs != null) {
+    parts.push(`Answered in ${formatDuration(timing.durationMs)}`);
+  }
+  if (timing.firstInteractionMs != null) {
     parts.push(`first input after ${formatDuration(timing.firstInteractionMs)}`);
   }
-  return <p className="review-timing">{parts.join(" · ")}</p>;
+  return parts.length ? <p className="review-timing">{parts.join(" · ")}</p> : null;
 }
 
 /** Score card plus the full answer review for one attempt, without a page around it. */
 function ResultSections({
   result,
   examineeFeedback,
+  actions,
 }: {
   result: AssessmentResult;
+  actions?: ReactNode;
   examineeFeedback?: {
     commentsByQuestionId: Record<string, string>;
     submitted: boolean;
@@ -318,7 +323,7 @@ function ResultSections({
         <h1>Overall score</h1>
         {result.takerUsername && (
           <p className="completed-by">
-            Completed by user <strong>{result.takerUsername}</strong>
+            Completed by <strong>{result.takerUsername}</strong>
           </p>
         )}
         <div className="score-ring neutral-score">{result.overallScore}%</div>
@@ -338,6 +343,7 @@ function ResultSections({
               : "No test-scope statement was provided."}
           </p>
         </div>
+        {actions}
       </section>
 
       <section className="review-section">
@@ -668,12 +674,13 @@ function ExamineeFeedbackReview({
 }
 
 export function ResultView({
-  result,
+  result: initialResult,
   collectFeedback = false,
   submittedFeedback = null,
   onBack,
   pdfLabel,
   onFinish,
+  allowAttemptExport = false,
 }: {
   result: AssessmentResult;
   collectFeedback?: boolean;
@@ -682,7 +689,10 @@ export function ResultView({
   /** The creator's report passes the test name; a test taker only ever sees the PDF name. */
   pdfLabel?: string;
   onFinish?: () => Promise<void>;
+  allowAttemptExport?: boolean;
 }) {
+  const [regraded, setRegraded] = useState<AssessmentResult | null>(null);
+  const result = regraded?.attemptId === initialResult.attemptId ? regraded : initialResult;
   return (
     <PdfAssessmentSplit
       attemptId={result.attemptId}
@@ -695,6 +705,9 @@ export function ResultView({
         ) : (
           <ResultSections
             result={result}
+            actions={allowAttemptExport && (
+              <RegradeAttemptButton key={result.attemptId} attemptId={result.attemptId} onResult={setRegraded} />
+            )}
             examineeFeedback={
               submittedFeedback
                 ? {
@@ -709,11 +722,12 @@ export function ResultView({
           />
         )}
         {/* With feedback to collect, the way back sits in the feedback card instead. */}
-        {onBack && !collectFeedback && (
+        {!collectFeedback && (onBack || allowAttemptExport) && (
           <div className="result-navigation">
-            <button className="secondary" type="button" onClick={onBack}>
-              Back to dashboard
-            </button>
+            {allowAttemptExport && <AttemptJsonExport attemptId={result.attemptId} />}
+            {onBack && (
+              <button className="secondary" type="button" onClick={onBack}>Back to dashboard</button>
+            )}
           </div>
         )}
         <AdministratorContact email={result.administratorEmail} />
@@ -889,11 +903,13 @@ export function QuizWorkspace({
   collectFeedback = false,
   onBack,
   onClosed,
+  allowAttemptExport = false,
 }: {
   initialAttempt: AttemptView;
   collectFeedback?: boolean;
   onBack?: () => void;
   onClosed?: () => void;
+  allowAttemptExport?: boolean;
 }) {
   const [attempt, setAttempt] = useState(initialAttempt);
   const [draft, setDraft] = useState<DraftAnswer>(initialAttempt.draft);
@@ -1100,7 +1116,7 @@ export function QuizWorkspace({
 
   if (onClosed && (result || pendingEvaluation)) return <main className="app-shell seb-launch-page"><p role="status">Your answers are saved. Opening assessment review…</p></main>;
   if (result) {
-    return <ResultView result={result} collectFeedback={collectFeedback} onBack={onBack} />;
+    return <ResultView result={result} collectFeedback={collectFeedback} onBack={onBack} allowAttemptExport={allowAttemptExport} />;
   }
   if (pendingEvaluation) {
     return (
@@ -1221,7 +1237,7 @@ export function QuizWorkspace({
         ) : (
           <div className="free-response-question">
             <h2>
-              <QuestionPrompt text={question.prompt} />
+              <QuestionPrompt text={question.prompt} fixedPrompt={question.fixedPrompt} />
             </h2>
             <label htmlFor="freeResponse">Your response</label>
             <textarea

@@ -98,7 +98,8 @@ export type FixedRubric = z.infer<typeof fixedRubricSchema>;
 /** The Full/Half/None rubrics saved before levels were editable, in today's shape. */
 function upgradeLegacyFixedRubric(value: unknown): unknown {
   if (typeof value !== "object" || value === null || "levels" in value) return value;
-  const legacy = value as { criteria?: Array<Record<string, unknown>> };
+  const legacy = value as { criteria?: unknown };
+  if (!Array.isArray(legacy.criteria)) return value;
   return {
     ...value,
     levels: [
@@ -106,10 +107,14 @@ function upgradeLegacyFixedRubric(value: unknown): unknown {
       { label: "Half", percent: 50 },
       { label: "None", percent: 0 },
     ],
-    criteria: (legacy.criteria ?? []).map(({ full, half, none, ...criterion }) => ({
-      ...criterion,
-      descriptions: [full, half, none].map((text) => String(text ?? "")),
-    })),
+    criteria: legacy.criteria.map((entry: unknown) => {
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return entry;
+      const { full, half, none, ...criterion } = entry as Record<string, unknown>;
+      return {
+        ...criterion,
+        descriptions: [full, half, none].map((text) => String(text ?? "")),
+      };
+    }),
   };
 }
 
@@ -151,6 +156,13 @@ const blockBase = {
   warmup: z.boolean().default(false),
 };
 
+const freeResponseRubricFields = {
+  rubricPrompt: z.string().max(20_000).default(""),
+  fixedRubric: fixedRubricSchema.optional(),
+  // Keep the fixed rubric available when the author switches back.
+  modelWrittenRubric: z.boolean().optional(),
+};
+
 export const questionBlockSchema = z
   .preprocess(
     (value) => {
@@ -173,12 +185,15 @@ export const questionBlockSchema = z
       z.object({
         ...blockBase,
         type: z.literal("free_response"),
-        // How to build each question's rubric, sent after `prompt`. Older cards have none.
-        rubricPrompt: z.string().max(20_000).default(""),
-        // When set, every question is graded on this rubric instead of one the model writes.
-        fixedRubric: fixedRubricSchema.optional(),
-        // Set aside the fixed rubric for model-written ones, keeping it to switch back to.
-        modelWrittenRubric: z.boolean().optional(),
+        ...freeResponseRubricFields,
+      }),
+      z.object({
+        ...blockBase,
+        type: z.literal("fixed_free_response"),
+        count: z.literal(1).default(1),
+        candidatePoolSize: z.literal(1).default(1),
+        prompt: z.string().max(20_000),
+        ...freeResponseRubricFields,
       }),
       z.object({
         ...blockBase,
@@ -197,9 +212,15 @@ export const questionBlockSchema = z
     }
   });
 
+export function isFreeResponseBlock(
+  block: QuestionBlockConfig,
+): block is Extract<QuestionBlockConfig, { type: "free_response" | "fixed_free_response" }> {
+  return block.type === "free_response" || block.type === "fixed_free_response";
+}
+
 /** The fixed rubric a card grades on: none when it has none, or has set it aside. */
 export function activeFixedRubric(block: QuestionBlockConfig): FixedRubric | undefined {
-  if (block.type !== "free_response" || block.modelWrittenRubric) return undefined;
+  if (!isFreeResponseBlock(block) || block.modelWrittenRubric) return undefined;
   return block.fixedRubric;
 }
 
@@ -210,11 +231,18 @@ export const generationConfigSchema = z
   .superRefine((blocks, context) => {
     // Checked here rather than on the card, so an unfinished rubric still autosaves.
     blocks.forEach((block, index) => {
+      const label = block.name.trim() || `card ${index + 1}`;
+      if (block.type === "fixed_free_response" && !block.prompt.trim()) {
+        context.addIssue({
+          code: "custom",
+          path: [index, "prompt"],
+          message: `Enter question text for ${label}.`,
+        });
+      }
       const rubric = activeFixedRubric(block);
       if (!rubric) return;
       const problems = fixedRubricProblems(rubric);
       if (problems.length) {
-        const label = block.name.trim() || `card ${index + 1}`;
         context.addIssue({
           code: "custom",
           path: [index, "fixedRubric"],
@@ -342,6 +370,7 @@ export type AttemptListEntry = {
   materialKind: MaterialKind;
   /** Account taking this independently stored response. */
   takerUsername: string | null;
+  imported?: boolean;
   status: string;
   score: number | null;
   randomize: boolean;
@@ -437,7 +466,7 @@ export const modelWrittenRubricSchema = z.object({
 export function validateModelRubricPoints(rubric: Pick<Rubric, "criteria">) {
   const total = rubric.criteria.reduce((sum, criterion) => sum + criterion.points, 0);
   if (Math.abs(total - 100) > 0.01) {
-    throw new Error(`Rubric criteria must add up to 100 points. They total ${total}.`);
+    throw new Error(`The rubric totals ${total} points instead of 100.`);
   }
 }
 
@@ -571,6 +600,8 @@ export type Rubric = {
   sampleAnswers?: { partial: string; full: string };
 };
 
+export type FixedQuestionPrompt = { gradingSummary?: string };
+
 export type StoredFreeResponseQuestion = {
   type: "free_response";
   id: string;
@@ -583,6 +614,7 @@ export type StoredFreeResponseQuestion = {
   /** For a codebase: the file and lines the question draws on, when the generator reported them. */
   sourceLocation?: SourceLocation;
   prompt: string;
+  fixedPrompt?: FixedQuestionPrompt;
   rubric: Rubric;
   rubricSettings?: QuestionRubricSettings;
 };
@@ -708,6 +740,7 @@ export type ExamineeFeedback = {
 };
 
 export type AttemptOutline = {
+  imported?: boolean;
   disqualification?: string | null;
   generalFeedback?: string | null;
   attemptId: string;
@@ -821,7 +854,7 @@ export function draftHasAnswer(draft: DraftAnswer) {
 
 /** Per-item timing telemetry carried into the graded result and the review screen. */
 export type QuestionTiming = {
-  durationMs: number;
+  durationMs: number | null;
   /** Time from the question first being served to the first answer interaction. */
   firstInteractionMs: number | null;
 };
@@ -862,6 +895,7 @@ export type FreeResponseReview = ReviewBase & {
   type: "free_response";
   questionId: string;
   prompt: string;
+  fixedPrompt?: FixedQuestionPrompt;
   response: string;
   rubric: Rubric;
   score: number;
@@ -1060,7 +1094,8 @@ export function prepareFreeResponseQuestions(
     description: question.description.trim(),
     sourcePage: question.page,
     sourceLocation: locationOf(question),
-    prompt: question.prompt.trim(),
+    prompt: block.type === "fixed_free_response" ? block.prompt : question.prompt.trim(),
+    ...(block.type === "fixed_free_response" ? { fixedPrompt: {} } : {}),
     rubric: question.rubric,
   }));
 }
@@ -1137,12 +1172,14 @@ export function prepareFixedRubricQuestions(
     description: question.description.trim(),
     sourcePage: question.page,
     sourceLocation: locationOf(question),
-    prompt: question.prompt.trim() + (summary ? GRADING_SUMMARY_SEPARATOR + summary : ""),
+    ...(block.type === "fixed_free_response"
+      ? { prompt: block.prompt, fixedPrompt: summary ? { gradingSummary: summary } : {} }
+      : { prompt: question.prompt.trim() + (summary ? GRADING_SUMMARY_SEPARATOR + summary : "") }),
     rubric: compileFixedRubric(rubric),
     rubricSettings: {
       mode: "manual",
       manual: rubric,
-      instructions: block.type === "free_response" ? block.rubricPrompt : "",
+      instructions: block.type === "free_response" || block.type === "fixed_free_response" ? block.rubricPrompt : "",
     },
   }));
 }

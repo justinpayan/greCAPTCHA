@@ -72,6 +72,21 @@ function gradeDraft(question: StoredQuestion, answerJson: string | null) {
   return null;
 }
 
+export function finalizeDraft(question: StoredQuestion, answerJson: string | null, reason: SubmissionReason) {
+  const graded = gradeDraft(question, answerJson);
+  if (graded) return { ...graded, skipped: false, timedOut: false };
+  const timedOut = reason === "timeout";
+  return {
+    answerJson: null,
+    score: 0,
+    feedbackJson: noCreditFeedbackJson(question, timedOut
+      ? "Not answered before the overall time limit ran out."
+      : "Skipped. No response was submitted to grade."),
+    skipped: !timedOut,
+    timedOut,
+  };
+}
+
 /**
  * Lock every persisted draft in one operation-shaped pass. The timeout and manual submit paths
  * intentionally share this logic so entered work is treated identically at the bell.
@@ -109,24 +124,7 @@ export async function submitAttempt(attemptId: string, reason: SubmissionReason,
             )
           : 0;
       const durationMs = (row?.durationMs ?? 0) + activeVisitMs;
-      const graded = gradeDraft(question, row?.answerJson ?? null);
-      const unansweredMessage =
-        reason === "timeout"
-          ? "Not answered before the overall time limit ran out."
-          : "Skipped. No response was submitted to grade.";
-      const values = graded
-        ? {
-            ...graded,
-            skipped: false,
-            timedOut: false,
-          }
-        : {
-            answerJson: null,
-            score: 0,
-            feedbackJson: noCreditFeedbackJson(question, unansweredMessage),
-            skipped: reason === "manual",
-            timedOut: reason === "timeout",
-          };
+      const values = finalizeDraft(question, row?.answerJson ?? null, reason);
 
       if (row) {
         tx

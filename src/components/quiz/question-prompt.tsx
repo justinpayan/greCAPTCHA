@@ -2,7 +2,7 @@ import { Fragment } from "react";
 
 import { MathText } from "@/components/quiz/math-text";
 import { splitCode } from "@/lib/code-text";
-import { GRADING_SUMMARY_SEPARATOR } from "@/lib/quiz";
+import { GRADING_SUMMARY_SEPARATOR, type FixedQuestionPrompt } from "@/lib/quiz";
 
 /**
  * Prose that may quote code. Code is shown verbatim, and only the prose between it goes to the
@@ -35,16 +35,26 @@ function PromptText({ text }: { text: string }) {
  * A question's text. A fixed-rubric question ends with how it is graded, which is set apart on its
  * own line with a gap above it, so the participant does not read it as part of the question.
  */
-export function QuestionPrompt({ text }: { text: string }) {
-  const at = text.lastIndexOf(GRADING_SUMMARY_SEPARATOR);
-  if (at < 0) return <PromptText text={text} />;
+export function QuestionPrompt({ text, fixedPrompt }: { text: string; fixedPrompt?: FixedQuestionPrompt }) {
+  const at = fixedPrompt ? -1 : text.lastIndexOf(GRADING_SUMMARY_SEPARATOR);
+  const summary = fixedPrompt?.gradingSummary
+    ? GRADING_SUMMARY_SEPARATOR.trimStart() + fixedPrompt.gradingSummary
+    : at < 0 ? "" : text.slice(at).trim();
   return (
     <>
-      <PromptText text={text.slice(0, at)} />
+      {fixedPrompt ? (
+        <span className="fixed-question-text">
+          <PromptText text={text} />
+        </span>
+      ) : (
+        <PromptText text={at < 0 ? text : text.slice(0, at)} />
+      )}
       {/* A span shown as a block, because the question often sits inside a paragraph. */}
-      <span className="grading-summary">
-        <MathText text={text.slice(at).trim()} />
-      </span>
+      {summary && (
+        <span className="grading-summary">
+          <MathText text={summary} />
+        </span>
+      )}
     </>
   );
 }

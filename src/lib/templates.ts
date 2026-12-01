@@ -34,6 +34,12 @@ import {
 
 const DRAFT_KEY = "template_draft";
 
+export class TemplateNameConflictError extends Error {
+  constructor(readonly templateName: string) {
+    super(`You already have a test named “${templateName}”. Choose a different name.`);
+  }
+}
+
 export async function listTemplates(ownerUserId: string): Promise<StudyTemplateSummary[]> {
   const rows = await db
     .select({
@@ -101,32 +107,29 @@ export async function saveTemplate(
   const now = new Date().toISOString();
   const invitation = isInvitationTemplate({ apiKeyPayer, materialUploader, config });
   const configJson = JSON.stringify({ ...config, invitation });
-  const duplicateTemplate = await db
-    .select()
-    .from(studyTemplates)
-    .where(
-      and(
+  const checkName = (reader: Pick<typeof db, "select">) => {
+    const duplicateTemplate = reader
+      .select({ id: studyTemplates.id })
+      .from(studyTemplates)
+      .where(and(
         eq(studyTemplates.ownerUserId, ownerUserId),
         sql`lower(${studyTemplates.name}) = lower(${trimmed})`,
         templateId ? ne(studyTemplates.id, templateId) : undefined,
-      ),
-    )
-    .get();
-  const duplicateSet = await db
-    .select({ id: questionSets.id })
-    .from(questionSets)
-    .where(
-      and(
+      ))
+      .get();
+    const duplicateSet = reader
+      .select({ id: questionSets.id })
+      .from(questionSets)
+      .where(and(
         eq(questionSets.ownerUserId, ownerUserId),
         sql`lower(${questionSets.name}) = lower(${trimmed})`,
-      ),
-    )
-    .get();
-  if (duplicateTemplate || duplicateSet) {
-    throw new Error(`You already have a test named “${trimmed}”. Choose a different name.`);
-  }
+      ))
+      .get();
+    if (duplicateTemplate || duplicateSet) throw new TemplateNameConflictError(trimmed);
+  };
 
   if (templateId) {
+    checkName(db);
     const existing = await db
       .select()
       .from(studyTemplates)
@@ -185,9 +188,9 @@ export async function saveTemplate(
   }
 
   const id = randomUUID();
-  await db
-    .insert(studyTemplates)
-    .values({
+  db.transaction((tx) => {
+    checkName(tx);
+    tx.insert(studyTemplates).values({
       id,
       ownerUserId,
       name: trimmed,
@@ -197,7 +200,8 @@ export async function saveTemplate(
       takerAllowlistJson: serializeAllowlist(takerAllowlist ?? null),
       createdAt: now,
       updatedAt: now,
-    });
+    }).run();
+  }, { behavior: "immediate" });
   return {
     id,
     name: trimmed,

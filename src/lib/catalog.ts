@@ -249,7 +249,7 @@ export async function deleteQuestionSet(id: string, ownerUserId: string) {
  * next request, which is how a session that has run out of time is stopped.
  */
 function requireOwnedAttempt(id: string, ownerUserId: string) {
-  const row = db.select({ questionSetId: attempts.questionSetId, materialUploader: questionSets.materialUploader }).from(attempts)
+  const row = db.select({ questionSetId: attempts.questionSetId, materialUploader: questionSets.materialUploader, imported: attempts.imported }).from(attempts)
     .innerJoin(questionSets, eq(questionSets.id, attempts.questionSetId))
     .where(and(eq(attempts.id, id), eq(questionSets.ownerUserId, ownerUserId))).get();
   if (!row) throw new Error("Attempt not found.");
@@ -257,7 +257,8 @@ function requireOwnedAttempt(id: string, ownerUserId: string) {
 }
 
 export async function setAttemptLinkEnabled(id: string, enabled: boolean, ownerUserId: string) {
-  requireOwnedAttempt(id, ownerUserId);
+  const attempt = requireOwnedAttempt(id, ownerUserId);
+  if (attempt.imported) throw new Error("Imported attempts do not have participant links.");
   const result = await db
     .update(attempts)
     .set({ linkEnabled: enabled })
@@ -318,6 +319,7 @@ export async function resetAttempt(id: string, ownerUserId: string): Promise<{
       .where(and(eq(attempts.id, id), eq(questionSets.ownerUserId, ownerUserId))).get();
     if (!row) throw new Error("Attempt not found.");
     const { attempt, set } = row;
+    if (attempt.imported) throw new Error("An imported attempt cannot be reset.");
     const cleared = tx.delete(attemptAnswers).where(eq(attemptAnswers.attemptId, id)).run();
     const hadStarted = cleared.changes > 0 || attempt.activeQuestionStartedAt !== null || attempt.status !== "active";
     tx.update(attempts).set({
@@ -351,6 +353,7 @@ export async function listAttempts(ownerUserId: string): Promise<AttemptListEntr
       paperName: questionSets.paperName,
       materialKind: questionSets.materialKind,
       takerUsername: attempts.takerUsername,
+      imported: attempts.imported,
     })
     .from(attempts)
     .innerJoin(questionSets, eq(questionSets.id, attempts.questionSetId))
@@ -359,11 +362,11 @@ export async function listAttempts(ownerUserId: string): Promise<AttemptListEntr
     .limit(LIST_LIMIT);
 
   const answered = await db
-    .select({ attemptId: attemptAnswers.attemptId, total: count() })
+    .select({ attemptId: attemptAnswers.attemptId, total: count(), withAnswer: count(attemptAnswers.answerJson) })
     .from(attemptAnswers)
     .where(isNotNull(attemptAnswers.submittedAt))
     .groupBy(attemptAnswers.attemptId);
-  const answeredByAttempt = new Map(answered.map((row) => [row.attemptId, row.total]));
+  const answeredByAttempt = new Map(answered.map((row) => [row.attemptId, row]));
 
   return rows.map((row) => ({
     id: row.id,
@@ -372,11 +375,12 @@ export async function listAttempts(ownerUserId: string): Promise<AttemptListEntr
     paperName: row.paperName,
     materialKind: row.materialKind === "code" ? "code" : "pdf",
     takerUsername: row.takerUsername ?? null,
+    imported: row.imported,
     status: row.status,
     score: row.score,
     randomize: row.randomize,
     linkEnabled: row.linkEnabled,
-    answeredCount: answeredByAttempt.get(row.id) ?? 0,
+    answeredCount: (row.imported ? answeredByAttempt.get(row.id)?.withAnswer : answeredByAttempt.get(row.id)?.total) ?? 0,
     totalQuestions: (JSON.parse(row.questionOrderJson) as string[]).length,
     createdAt: row.createdAt,
     completedAt: row.completedAt,
@@ -416,6 +420,7 @@ export async function listCreatedTests(ownerUserId: string): Promise<CreatedTest
         paperName: questionSets.paperName,
         materialKind: questionSets.materialKind,
         takerUsername: attempts.takerUsername,
+        imported: attempts.imported,
         sourceTemplateId: questionSets.sourceTemplateId,
         deletesSet: sql<number>`(${questionSets.materialUploader} = 'taker' AND count(*) OVER (PARTITION BY ${attempts.questionSetId}) = 1)`,
         disqualification: conferenceSubmissions.disqualification,
@@ -426,12 +431,12 @@ export async function listCreatedTests(ownerUserId: string): Promise<CreatedTest
       .where(eq(questionSets.ownerUserId, ownerUserId))
       .orderBy(desc(attempts.createdAt)),
     db
-      .select({ attemptId: attemptAnswers.attemptId, total: count() })
+      .select({ attemptId: attemptAnswers.attemptId, total: count(), withAnswer: count(attemptAnswers.answerJson) })
       .from(attemptAnswers)
       .where(isNotNull(attemptAnswers.submittedAt))
       .groupBy(attemptAnswers.attemptId),
   ]);
-  const answeredByAttempt = new Map(answered.map((row) => [row.attemptId, row.total]));
+  const answeredByAttempt = new Map(answered.map((row) => [row.attemptId, row]));
   const attemptsBySet = new Map<string, CreatedTestEntry["attempts"]>();
   const attemptsByTemplate = new Map<string, CreatedTestEntry["attempts"]>();
 
@@ -444,11 +449,12 @@ export async function listCreatedTests(ownerUserId: string): Promise<CreatedTest
       paperName: row.paperName,
       materialKind: row.materialKind === "code" ? "code" : "pdf",
       takerUsername: row.takerUsername ?? null,
+      imported: row.imported,
       status: row.status,
       score: row.score,
       randomize: row.randomize,
       linkEnabled: row.linkEnabled,
-      answeredCount: answeredByAttempt.get(row.id) ?? 0,
+      answeredCount: (row.imported ? answeredByAttempt.get(row.id)?.withAnswer : answeredByAttempt.get(row.id)?.total) ?? 0,
       totalQuestions: (JSON.parse(row.questionOrderJson) as string[]).length,
       createdAt: row.createdAt,
       completedAt: row.completedAt,

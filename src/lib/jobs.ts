@@ -7,6 +7,8 @@ import { and, asc, count, desc, eq, inArray, isNull, lt } from "drizzle-orm";
 
 import { db, databaseFile } from "@/db";
 import { attempts, conferenceSubmissions, jobs, questionSets } from "@/db/schema";
+import { queueFileDeletions, runFileCleanup } from "@/lib/account-deletion";
+import { executeAttemptOcr, PermanentScanError, type AttemptOcrPayload } from "@/lib/attempt-ocr";
 import { writeEncryptedFile } from "@/lib/data-encryption";
 import { executeGeneration, type GenerationJobPayload } from "@/lib/generation";
 import { deleteManuscript } from "@/lib/manuscripts";
@@ -124,6 +126,7 @@ export async function enqueueGenerationJob(
 export async function enqueueGradingJob(
   attemptId: string,
   credential: { apiKey?: string; credentialOwnerUserId?: string; conferenceCredentialId?: string },
+  { regrade = false } = {},
 ) {
   const row = await db
     .select({
@@ -138,7 +141,8 @@ export async function enqueueGradingJob(
     .where(eq(attempts.id, attemptId))
     .get();
   if (!row) throw new Error("Attempt not found.");
-  if (row.status === "graded" && row.gradingJson) {
+  if (regrade && row.status !== "graded") throw new Error("Only graded attempts can be regraded.");
+  if (!regrade && row.status === "graded" && row.gradingJson) {
     const result = JSON.parse(row.gradingJson) as AssessmentResult;
     return {
       result: hydrateAssessmentResult(result, {
@@ -174,6 +178,7 @@ export async function enqueueGradingJob(
         attemptId,
         credentialOwnerUserId: credential.credentialOwnerUserId,
         conferenceCredentialId: credential.conferenceCredentialId,
+        ...(regrade ? { regrade } : {}),
       }),
       attemptId,
       createdAt: new Date().toISOString(),
@@ -199,6 +204,32 @@ export async function enqueueGradingJob(
   if (credential.apiKey) registerJobKey(id, credential.apiKey);
   void tick();
   return { jobId: id, status: "queued" };
+}
+
+export function enqueueAttemptScan(ownerUserId: string, questionSetId: string, questionRevision: number, bytes: Buffer, participantLabel?: string) {
+  const jobId = randomUUID();
+  const root = uploadRoot();
+  fs.mkdirSync(root, { recursive: true });
+  const filePath = path.join(root, `${jobId}.pdf`);
+  const payload: AttemptOcrPayload = {
+    questionSetId, questionRevision, attemptId: randomUUID(), filePath, participantLabel, credentialOwnerUserId: ownerUserId,
+  };
+  try {
+    writeEncryptedFile(filePath, bytes, "job-upload");
+    db.insert(jobs).values({
+      id: jobId,
+      ownerUserId,
+      type: "attempt_ocr",
+      payloadJson: JSON.stringify(payload),
+      attemptId: payload.attemptId,
+      createdAt: new Date().toISOString(),
+    }).run();
+  } catch (error) {
+    fs.rmSync(filePath, { force: true });
+    throw error;
+  }
+  void tick();
+  return { jobId };
 }
 
 export async function enqueueAutomaticGrading(attemptId: string) {
@@ -271,6 +302,7 @@ export async function retryOwnedJob(id: string, ownerUserId: string, apiKey?: st
     .where(and(eq(jobs.id, id), eq(jobs.ownerUserId, ownerUserId), eq(jobs.status, "failed")))
     .get();
   if (!job) throw new Error("Retryable job not found.");
+  if (job.type === "attempt_ocr") throw new Error("Upload the scan again to restart transcription.");
   if (job.type === "generation") {
     const payload = JSON.parse(job.payloadJson) as GenerationJobPayload;
     if (!fs.existsSync(payload.filePath)) {
@@ -387,11 +419,13 @@ async function claimNextJob() {
 }
 
 async function executeJob(job: typeof jobs.$inferSelect & { runCount: number }) {
+  const scan = job.type === "attempt_ocr" ? JSON.parse(job.payloadJson) as AttemptOcrPayload : null;
+  const currentRun = and(eq(jobs.id, job.id), eq(jobs.status, "running"), eq(jobs.runCount, job.runCount));
   const heartbeat = setInterval(() => {
     void db
       .update(jobs)
       .set({ leaseUntil: new Date(Date.now() + LEASE_MS).toISOString() })
-      .where(and(eq(jobs.id, job.id), eq(jobs.status, "running")))
+      .where(currentRun)
       .run();
   }, 60_000);
   heartbeat.unref();
@@ -413,40 +447,46 @@ async function executeJob(job: typeof jobs.$inferSelect & { runCount: number }) 
       }, job.id);
       fs.rmSync(payload.filePath, { force: true });
     } else if (job.type === "grading") {
-      const { attemptId, credentialOwnerUserId, conferenceCredentialId } = JSON.parse(job.payloadJson) as {
+      const { attemptId, credentialOwnerUserId, conferenceCredentialId, regrade } = JSON.parse(job.payloadJson) as {
         attemptId: string;
         credentialOwnerUserId?: string;
         conferenceCredentialId?: string;
+        regrade?: boolean;
       };
-      const apiKey = conferenceCredentialId
+      const getKey = async () => conferenceCredentialId
         ? requireConferenceCredential(conferenceCredentialId)
         : credentialOwnerUserId
-        ? await requireOpenRouterCredential(credentialOwnerUserId, attemptEndpoint(attemptId))
+        ? requireOpenRouterCredential(credentialOwnerUserId, attemptEndpoint(attemptId))
         : requireJobKey(job.id);
       const { ensureGraded } = await import("@/lib/grading");
-      result = await ensureGraded(attemptId, apiKey);
+      result = await ensureGraded(attemptId, regrade ? getKey : await getKey(), {
+        regrade,
+        canCommit: () => Boolean(db.select({ id: jobs.id }).from(jobs).where(currentRun).get()),
+      });
       if (conferenceCredentialId) deleteConferenceCredential(conferenceCredentialId);
+    } else if (scan) {
+      result = await executeAttemptOcr(job.id, job.runCount, scan);
     } else {
       throw new Error("Unknown job type.");
     }
-    if (db.select().from(jobs).where(eq(jobs.id, job.id)).get()?.status !== "running") {
+    if (!db.select({ id: jobs.id }).from(jobs).where(currentRun).get()) {
       deleteJobKey(job.id);
       return;
     }
-    await db
-      .update(jobs)
-      .set({
+    db.transaction((tx) => {
+      const written = tx.update(jobs).set({
         status: "completed",
         resultJson: JSON.stringify(result),
         progressCurrent: job.type === "generation" ? job.progressTotal : 1,
         completedAt: new Date().toISOString(),
         leaseUntil: null,
-      })
-      .where(eq(jobs.id, job.id))
-      .run();
+      }).where(currentRun).run();
+      if (written.changes && scan) queueFileDeletions([scan.filePath]);
+    });
+    if (scan) runFileCleanup();
     deleteJobKey(job.id);
   } catch (error) {
-    if (db.select().from(jobs).where(eq(jobs.id, job.id)).get()?.status !== "running") {
+    if (!db.select({ id: jobs.id }).from(jobs).where(currentRun).get()) {
       deleteJobKey(job.id);
       return;
     }
@@ -456,25 +496,27 @@ async function executeJob(job: typeof jobs.$inferSelect & { runCount: number }) 
       error,
       job.type === "generation"
         ? "Question generation failed. The model's response could not be used; run it again or choose a different model."
-        : "Grading failed. The model's response could not be used; run the evaluation again.",
+        : scan
+          ? "Scan transcription failed. Upload a clear PDF or import a JSON attempt."
+          : "Grading failed. The model's response could not be used; run the evaluation again.",
     );
     const interrupted = error instanceof JobKeyUnavailableError;
-    const retry = !interrupted && job.runCount < MAX_RUNS;
+    const retry = !interrupted && !(error instanceof PermanentScanError) && job.runCount < MAX_RUNS;
     if (!retry && !interrupted && job.type === "generation") {
       const payload = JSON.parse(job.payloadJson) as GenerationJobPayload;
       fs.rmSync(payload.filePath, { force: true });
       deleteManuscript(payload.questionSetId);
     }
-    await db
-      .update(jobs)
-      .set({
+    db.transaction((tx) => {
+      const written = tx.update(jobs).set({
         status: retry ? "queued" : "failed",
         error: encodeJobError(error, message.slice(0, 1000)),
         leaseUntil: null,
         completedAt: retry ? null : new Date().toISOString(),
-      })
-      .where(eq(jobs.id, job.id))
-      .run();
+      }).where(currentRun).run();
+      if (written.changes && scan && !retry) queueFileDeletions([scan.filePath]);
+    });
+    if (scan && !retry) runFileCleanup();
     if (!retry) deleteJobKey(job.id);
   } finally {
     clearInterval(heartbeat);

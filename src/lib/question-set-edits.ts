@@ -128,7 +128,10 @@ function editFreeResponse(
   }
   return {
     ...question,
-    prompt: rubric.fixed && rubric.summary.trim() ? changes.prompt + GRADING_SUMMARY_SEPARATOR + rubric.summary : changes.prompt,
+    prompt: !question.fixedPrompt && rubric.fixed && rubric.summary.trim()
+      ? changes.prompt + GRADING_SUMMARY_SEPARATOR + rubric.summary
+      : changes.prompt,
+    ...(question.fixedPrompt ? { fixedPrompt: rubric.fixed && rubric.summary.trim() ? { gradingSummary: rubric.summary } : {} } : {}),
     rubric,
     rubricSettings: { ...settings, ...(needsReview ? { manualNeedsReview: true } : {}) },
   };

@@ -11,7 +11,14 @@ import { manuscriptPath, readManuscript, readTemplateMaterial, templateMaterialP
 import { getOpenRouterModels } from "@/lib/openrouter";
 import { bundleTokens, parseBundle } from "@/lib/code-bundle";
 import { countPdfPages } from "@/lib/pdf-title";
-import { materialKindOf, type PdfEngine, type QuestionBlockConfig, type StoredQuestion } from "@/lib/quiz";
+import {
+  isFreeResponseBlock,
+  materialKindOf,
+  type FixedRubric,
+  type PdfEngine,
+  type QuestionBlockConfig,
+  type StoredQuestion,
+} from "@/lib/quiz";
 
 /**
  * Rough OpenRouter cost estimates for a test taker who pays with their own key.
@@ -81,14 +88,23 @@ function cost(tokens: Tokens, price: ModelPrice) {
   return tokens.input * price.promptPerToken + tokens.output * price.completionPerToken;
 }
 
+type GenerationCostBlock = Pick<QuestionBlockConfig, "count" | "candidatePoolSize"> & {
+  type?: QuestionBlockConfig["type"];
+  fixedRubric?: FixedRubric;
+  modelWrittenRubric?: boolean;
+};
+
+function needsGenerationRequest(block: GenerationCostBlock): boolean {
+  return block.type !== "fixed_free_response" || !block.fixedRubric || !!block.modelWrittenRubric;
+}
+
 /**
- * Generating a set: one request per question family, each sending the whole PDF or codebase. The
- * OCR engine, where one is used, is charged per page on each of those requests. `codeTokens`, when
- * given, replaces the PDF: the codebase's size in tokens.
+ * Each model request sends the whole PDF or codebase. OCR is charged per page on each request.
+ * `codeTokens`, when given, replaces the PDF with the codebase's size in tokens.
  */
 export function generationCost(input: {
   price: ModelPrice;
-  blocks: Array<Pick<QuestionBlockConfig, "count" | "candidatePoolSize">>;
+  blocks: GenerationCostBlock[];
   pages: number;
   pdfEngine: PdfEngine;
   codeTokens?: number;
@@ -98,17 +114,19 @@ export function generationCost(input: {
     let total = 0;
     let generatedSoFar = 0;
     for (const block of input.blocks) {
-      total += cost(
-        {
-          input:
-            material.tokens +
-            GENERATION_PROMPT_TOKENS +
-            generatedSoFar * PREVIOUS_QUESTION_TOKENS,
-          output: block.candidatePoolSize * GENERATED_QUESTION_TOKENS[bound],
-        },
-        input.price,
-      );
-      total += material.fee;
+      if (needsGenerationRequest(block)) {
+        const previousTokens = block.type === "fixed_free_response"
+          ? 0
+          : generatedSoFar * PREVIOUS_QUESTION_TOKENS;
+        total += cost(
+          {
+            input: material.tokens + GENERATION_PROMPT_TOKENS + previousTokens,
+            output: block.candidatePoolSize * GENERATED_QUESTION_TOKENS[bound],
+          },
+          input.price,
+        );
+        total += material.fee;
+      }
       generatedSoFar += block.count;
     }
     return total;
@@ -236,20 +254,22 @@ export async function invitationCostEstimate(template: {
   const pageCount = pages ?? TYPICAL_PAGE_COUNT;
   const codeTokens = code ? (knownCodeTokens ?? TYPICAL_CODE_TOKENS) : undefined;
   const freeResponseBlocks = template.config.blocks
-    .filter((block) => block.type === "free_response")
+    .filter(isFreeResponseBlock)
     .map((block) => block.count);
   return {
     modelId: template.config.modelId,
     modelName: details?.name ?? template.config.modelId,
-    generation: details?.price
-      ? generationCost({
-          price: details.price,
-          blocks: template.config.blocks,
-          pages: pageCount,
-          pdfEngine: template.config.pdfEngine,
-          codeTokens,
-        })
-      : null,
+    generation: template.config.blocks.some(needsGenerationRequest)
+      ? details?.price
+        ? generationCost({
+            price: details.price,
+            blocks: template.config.blocks,
+            pages: pageCount,
+            pdfEngine: template.config.pdfEngine,
+            codeTokens,
+          })
+        : null
+      : { low: 0, high: 0 },
     grading: details?.price ? gradingCost({ price: details.price, freeResponseBlocks,
       pages: pageCount, pdfEngine: template.config.pdfEngine, codeTokens }) : null,
     pages: pageCount,

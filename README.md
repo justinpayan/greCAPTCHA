@@ -54,6 +54,13 @@ public demo.
 
 ## Researcher workflow
 
+Saved question configurations can be shared using the import and export controls
+under **Advanced → Saved templates**. See the [template JSON format](docs/template-json.md).
+
+Test owners can import attempt JSON or a completed PDF printout from a generated
+question set’s overview. Scans are transcribed into ungraded attempts for the
+owner to grade when ready. See the [attempt JSON format and API](docs/attempt-json.md).
+
 1. Create an account at `/signup` with a username and password, or return
    through `/login`.
 2. Independently choose **who pays OpenRouter costs** and **who uploads source

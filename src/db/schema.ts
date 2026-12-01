@@ -235,6 +235,7 @@ export const attempts = sqliteTable(
     // The signed-in account taking this response.
     takerUserId: text("taker_user_id").references(() => users.id),
     takerUsername: text("taker_username"),
+    imported: integer("imported", { mode: "boolean" }).notNull().default(false),
     /**
      * Snapshotted from the question set so editing a set cannot change an attempt under way.
      */

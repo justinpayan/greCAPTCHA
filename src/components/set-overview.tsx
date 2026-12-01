@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 
+import { AttemptImport } from "@/components/attempt-transfer";
 import { Brand } from "@/components/brand";
 import { PrintableQuestionSet } from "@/components/printable-question-set";
 import { QuestionSetEditor } from "@/components/question-set-editor";
@@ -95,7 +96,7 @@ function ItemDetail({ question }: { question: StoredQuestion }) {
   return (
     <div className="item-detail">
       <p className="item-text">
-        <QuestionPrompt text={question.prompt} />
+        <QuestionPrompt text={question.prompt} fixedPrompt={question.fixedPrompt} />
       </p>
       <span className="review-label">Rubric</span>
       <p className="item-note">
@@ -151,6 +152,7 @@ export function SetOverview({
   onSaved,
   onQuestionsSaved,
   onBack,
+  onImported,
 }: {
   overview: QuestionSetOverview;
   onSaved: (patch: {
@@ -160,6 +162,7 @@ export function SetOverview({
   }) => void;
   onQuestionsSaved: (overview: QuestionSetOverview) => void;
   onBack: () => void;
+  onImported: (questionSetId: string) => void;
 }) {
   const [name, setName] = useState(overview.name);
   const [limitMinutes, setLimitMinutes] = useState(limitToMinutes(overview.overallTimeLimitSeconds));
@@ -382,6 +385,8 @@ export function SetOverview({
           Generated: <strong>{new Date(overview.createdAt).toLocaleString()}</strong>
         </span>
       </div>
+
+      {!editingQuestions && <AttemptImport key={overview.id} overview={overview} onImported={onImported} />}
 
       {editingQuestions ? (
         <QuestionSetEditor

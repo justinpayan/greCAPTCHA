@@ -2,12 +2,13 @@
 
 import { useState } from "react";
 import { Brand } from "@/components/brand";
-import { activeFixedRubric, type InvitationTemplateOverview } from "@/lib/quiz";
+import { activeFixedRubric, isFreeResponseBlock, type InvitationTemplateOverview } from "@/lib/quiz";
 
 const TYPE_LABELS = {
   fill_blank: "Fill in the blank",
   multiple_choice: "Multiple choice",
   free_response: "Free response",
+  fixed_free_response: "Fixed free-response",
 } as const;
 
 function formatLimit(seconds: number | null) {
@@ -130,7 +131,9 @@ export function TemplateOverview({
                 {block.count} {block.count === 1 ? "question" : "questions"}
               </span>
             </div>
-            <p className="summary-description">{block.prompt}</p>
+            <p className={block.type === "fixed_free_response" ? "summary-description fixed-question-text" : "summary-description"}>
+              {block.prompt}
+            </p>
             {activeFixedRubric(block) && (
               <p className="summary-description">
                 <strong>Fixed rubric:</strong>{" "}
@@ -139,7 +142,7 @@ export function TemplateOverview({
                   .join(" · ")}
               </p>
             )}
-            {block.type === "free_response" &&
+            {isFreeResponseBlock(block) &&
               !activeFixedRubric(block) &&
               block.rubricPrompt.trim() && (
               <p className="summary-description">

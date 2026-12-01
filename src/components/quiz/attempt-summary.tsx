@@ -44,13 +44,13 @@ export function AttemptSummary({
     "checking" | "available" | "unavailable" | "unknown"
   >("checking");
   const takerPaysForGrading =
-    outline.apiKeyPayer === "taker" && outline.gradable && !outline.graded;
+    !outline.imported && outline.apiKeyPayer === "taker" && outline.gradable && !outline.graded;
   const gradingEstimate = useGradingCostEstimate(outline.attemptId, takerPaysForGrading);
 
   const started = outline.answeredCount > 0;
   const complete = outline.graded || outline.gradable;
   useEffect(() => {
-    if (outline.apiKeyPayer !== "creator" || !outline.gradable || outline.graded) return;
+    if (outline.imported || outline.apiKeyPayer !== "creator" || !outline.gradable || outline.graded) return;
     let active = true;
     setCreatorCredentialAvailability("checking");
     void fetch("/api/openrouter/credential", { cache: "no-store" })
@@ -70,10 +70,12 @@ export function AttemptSummary({
     return () => {
       active = false;
     };
-  }, [outline.apiKeyPayer, outline.gradable, outline.graded]);
+  }, [outline.apiKeyPayer, outline.gradable, outline.graded, outline.imported]);
 
   const awaitingEvaluationHint =
-    outline.apiKeyPayer === "creator"
+    outline.imported
+      ? "Grade this attempt using your saved API key for the test’s configured model."
+      : outline.apiKeyPayer === "creator"
       ? creatorCredentialAvailability === "available"
         ? "Your saved OpenRouter API key is ready. Run the evaluation."
         : creatorCredentialAvailability === "unavailable"
@@ -93,12 +95,12 @@ export function AttemptSummary({
     : 0;
   const actionLabel = working
     ? complete
-      ? "Loading results…"
+      ? outline.imported && !outline.graded ? "Grading…" : "Loading results…"
       : "Opening…"
     : outline.graded
       ? "Show results"
       : outline.gradable
-        ? "Run evaluation"
+        ? outline.imported ? "Grade" : "Run evaluation"
         : started
           ? "Resume attempt"
           : "Start attempt";
@@ -124,7 +126,9 @@ export function AttemptSummary({
         ? await fetch(`/api/attempts/${outline.attemptId}/grading`, {
             cache: "no-store",
           })
-        : await (async () => {
+        : outline.imported
+          ? await fetch(`/api/attempts/${outline.attemptId}/owner-grade`, { method: "POST" })
+          : await (async () => {
             const keyForJob =
               outline.apiKeyPayer === "taker"
                 ? keySource === "oauth"
@@ -160,8 +164,7 @@ export function AttemptSummary({
     } catch (caught) {
       const message = userFacingMessage(caught, "Unable to grade the attempt.");
       // The key panel is only on screen for a conference attempt that still needs grading.
-      const panelShown =
-        outline.apiKeyPayer === "taker" && outline.gradable && !outline.graded;
+      const panelShown = takerPaysForGrading;
       if (isOpenRouterError(caught) && panelShown) setKeyError(message);
       else setError(message);
     } finally {
@@ -184,7 +187,7 @@ export function AttemptSummary({
           </div>
           {outline.takerUsername && (
             <p className="completed-by">
-              Completed by user <strong>{outline.takerUsername}</strong>
+              Completed by <strong>{outline.takerUsername}</strong>
             </p>
           )}
         </div>
@@ -228,10 +231,7 @@ export function AttemptSummary({
             type="button"
             disabled={
               working ||
-              (outline.apiKeyPayer === "taker" &&
-                outline.gradable &&
-                !outline.graded &&
-                !apiKey)
+              (takerPaysForGrading && !apiKey)
             }
             onClick={complete ? showGrading : beginOrResume}
           >
@@ -299,7 +299,7 @@ export function AttemptSummary({
               {item.blockName && <span className="summary-block">{item.blockName}</span>}
               {item.warmup && <span className="pill">Warm-up</span>}
               <span className={`summary-state ${item.answered ? "done" : ""}`}>
-                {item.answered ? "Answered" : "Pending"}
+                {item.answered ? "Answered" : outline.imported ? "Unanswered" : "Pending"}
               </span>
             </div>
             <p className="summary-description">

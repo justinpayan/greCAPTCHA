@@ -196,6 +196,7 @@ export async function requireAttemptOwner(attemptId: string, ownerUserId: string
       takerUserId: attempts.takerUserId,
       ownerUsername: users.username,
       takerUsername: attempts.takerUsername,
+      imported: attempts.imported,
     })
     .from(attempts)
     .innerJoin(questionSets, eq(questionSets.id, attempts.questionSetId))
@@ -205,7 +206,7 @@ export async function requireAttemptOwner(attemptId: string, ownerUserId: string
   if (!row) throw new Error("Attempt not found.");
   // Attempts completed by their owner before taker tracking was introduced have no recorded
   // taker. Opening their researcher summary is enough to backfill the only identifiable account.
-  if (row.status === "graded" && !row.takerUserId && !row.takerUsername) {
+  if (row.status === "graded" && !row.imported && !row.takerUserId && !row.takerUsername) {
     await db
       .update(attempts)
       .set({ takerUserId: ownerUserId, takerUsername: row.ownerUsername })
@@ -435,7 +436,8 @@ export async function getAttemptOutline(attemptId: string): Promise<AttemptOutli
         .where(eq(attemptQuestionFeedback.attemptId, attemptId))
     : [];
   const answeredIds = new Set(
-    answers.filter((answer) => answer.submittedAt).map((answer) => answer.questionId),
+    answers.filter((answer) => answer.submittedAt && (!quiz.attempt.imported || answer.answerJson))
+      .map((answer) => answer.questionId),
   );
 
   const items = quiz.order.map((questionId, index): AttemptOutlineItem => {
@@ -458,6 +460,7 @@ export async function getAttemptOutline(attemptId: string): Promise<AttemptOutli
     attemptId,
     questionSetId: quiz.set.id,
     takerUsername: quiz.attempt.takerUsername,
+    imported: quiz.attempt.imported,
     setLabel: await questionSetTestLabel(quiz.set.id),
     paperName: quiz.set.paperName,
     contributions: quiz.set.contributions,
@@ -472,7 +475,9 @@ export async function getAttemptOutline(attemptId: string): Promise<AttemptOutli
     answeredCount,
     scoredQuestionCount: items.filter((item) => !item.warmup).length,
     graded,
-    gradable: !graded && answeredCount === items.length && items.length > 0,
+    gradable: !graded && (quiz.attempt.imported
+      ? quiz.attempt.status === "submitted"
+      : answeredCount === items.length && items.length > 0),
     participantBaseUrl: (process.env.PUBLIC_BASE_URL ?? "").trim().replace(/\/+$/, ""),
     examineeFeedback: feedback
       ? {
@@ -582,7 +587,7 @@ export function buildResult(input: {
       skipped: boolean;
       timedOut: boolean;
     } = {
-      durationMs: answer.durationMs ?? 0,
+      durationMs: answer.durationMs ?? null,
       firstInteractionMs: answer.firstInteractionMs ?? null,
       warmup: isWarmup(question),
       skipped: answer.skipped,
@@ -623,6 +628,7 @@ export function buildResult(input: {
       type: "free_response",
       questionId,
       prompt: question.prompt,
+      ...(question.fixedPrompt ? { fixedPrompt: question.fixedPrompt } : {}),
       response: (JSON.parse(answer.answerJson ?? "{}") as { response?: string }).response ?? "",
       rubric: withoutGeneratedFixedRubricAdditions(question.rubric),
       score: answer.score,
