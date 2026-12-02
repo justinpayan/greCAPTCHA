@@ -8,6 +8,10 @@ export function questionPdfSourceName({ paperName, materialKind }: QuestionPdfSo
   return materialKind === "pdf" ? paperName.replace(/\.pdf$/i, "") : paperName;
 }
 
+export function sanitizePdfFilenameStem(title: string): string {
+  return title.replace(/[\u0000-\u001f\u007f<>:"/\\|?*]/g, "_").trim().replace(/[. ]+$/, "");
+}
+
 export function questionPdfFilenames(
   sets: QuestionPdfSource[],
   withKey: boolean,
@@ -16,9 +20,7 @@ export function questionPdfFilenames(
   const suffix = withKey ? "_answer_key.pdf" : "_questions.pdf";
   return sets.map((set) => {
     const source = questionPdfSourceName(set);
-    const stem =
-      source.replace(/[\u0000-\u001f\u007f<>:"/\\|?*]/g, "_").trim().replace(/[. ]+$/, "") ||
-      "question-set";
+    const stem = sanitizePdfFilenameStem(source) || "question-set";
     let name = stem + suffix;
     let number = 2;
     while (used.has(name.normalize("NFC").toLowerCase())) {

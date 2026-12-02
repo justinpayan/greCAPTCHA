@@ -20,13 +20,17 @@ vi.mock("@/lib/question-pdf-renderer", () => ({
 
 import { POST } from "@/app/api/export/questions/route";
 import { GET as exportAttemptPdf } from "@/app/api/attempts/[id]/export/pdf/route";
+import AttemptReportPrintPage from "@/app/attempt/[id]/report/print/page";
 import QuestionSetPrintPage from "@/app/question-sets/[id]/print/page";
 import { db } from "@/db";
 import { attempts, questionSets, users } from "@/db/schema";
 import { createAccountSession, registerAccount } from "@/lib/accounts";
+import { attemptReportTitle } from "@/lib/attempt-report-title";
 import { questionPdfFilenames } from "@/lib/question-pdf-filenames";
 
 describe("question PDF export", () => {
+  const batchName = "AllQuestionsMattsCourseThird20";
+  const testTitle = "f48e8a5f-d07a-4d5a-b1fc-4e57aabbba00";
   let adminToken: string;
   let unverifiedToken: string;
 
@@ -38,7 +42,7 @@ describe("question PDF export", () => {
     adminToken = await createAccountSession(owner.id, { mfaVerified: true });
     unverifiedToken = await createAccountSession(owner.id);
     const fixture = {
-      name: "Batch - test",
+      name: `${batchName} — ${testTitle}`,
       contributions: "",
       modelId: "test",
       pdfEngine: "test",
@@ -94,13 +98,23 @@ describe("question PDF export", () => {
     const response = await download("own-report");
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toBe("application/pdf");
-    expect(response.headers.get("content-disposition")).toContain("attempt-own-report-report.pdf");
+    expect(response.headers.get("content-disposition")).toContain(`filename*=UTF-8''${testTitle}_report.pdf`);
     expect(response.headers.get("cache-control")).toContain("no-store");
     expect(await response.text()).toBe("%PDF-report");
     expect(mocks.renderPrintPdfs).toHaveBeenCalledWith(
       ["/attempt/own-report/report/print"], ".attempt-print-report .neutral-result",
       "rc_session=" + adminToken, expect.any(AbortSignal),
     );
+  });
+
+  it("uses the same test title in the printed report as in the download name", async () => {
+    const page = await AttemptReportPrintPage({ params: Promise.resolve({ id: "own-report" }) });
+    const html = renderToStaticMarkup(page);
+    expect(html).toContain(`<h1>${testTitle}</h1>`);
+    expect(html).not.toContain(batchName);
+    const source = { paperName: "Étude.v2.PDF", materialKind: "pdf" };
+    expect(attemptReportTitle({ ...source, name: "Midterm review" })).toBe("Midterm review");
+    expect(attemptReportTitle({ ...source, name: null })).toBe("Étude.v2");
   });
 
   it("deduplicates IDs and exports a named student PDF per set", async () => {
@@ -133,7 +147,7 @@ describe("question PDF export", () => {
       });
       const html = renderToStaticMarkup(page);
       expect(html).toContain("<h1>Étude.v2</h1>");
-      expect(html).not.toContain("Batch - test");
+      expect(html).not.toContain(batchName);
     }
   });
 

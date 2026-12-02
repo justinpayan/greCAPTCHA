@@ -4629,7 +4629,7 @@ mark.evidence:focus-visible {
     margin: 16mm 15mm;
   }
 
-  @page question-set {
+  @page grecaptcha-print {
     @bottom-left {
       content: "https://grecaptcha.com";
       font-family: Arial, sans-serif;
@@ -4666,6 +4666,7 @@ mark.evidence:focus-visible {
   }
 
   .attempt-print-report {
+    page: grecaptcha-print;
     max-width: none;
     margin: 0;
     padding: 0;
@@ -4703,7 +4704,7 @@ mark.evidence:focus-visible {
   }
 
   .print-sheet {
-    page: question-set;
+    page: grecaptcha-print;
     display: block;
     color: black;
     font-size: 11pt;

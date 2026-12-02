@@ -538,15 +538,16 @@ function ResultSections({
   );
 }
 
-export function PrintableAttemptReport({ result, outline }: {
+export function PrintableAttemptReport({ title, result, outline }: {
+  title: string;
   result: AssessmentResult;
-  outline: Pick<AttemptOutline, "setLabel" | "disqualification" | "generalFeedback" | "examineeFeedback">;
+  outline: Pick<AttemptOutline, "disqualification" | "generalFeedback" | "examineeFeedback">;
 }) {
   return (
     <main className="attempt-print-report">
       <header className="attempt-print-title">
         <p className="eyebrow">Attempt report</p>
-        <h1>{outline.setLabel}</h1>
+        <h1>{title}</h1>
         {outline.disqualification && <p>Disqualified · {outline.disqualification}</p>}
       </header>
       <ResultSections

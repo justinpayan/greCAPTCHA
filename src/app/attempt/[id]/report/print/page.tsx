@@ -2,6 +2,7 @@ import { notFound } from "next/navigation";
 
 import { PrintableAttemptReport } from "@/components/quiz/quiz-workspace";
 import { ownedPortableAttempt } from "@/lib/attempt-portability";
+import { attemptReportTitle } from "@/lib/attempt-report-title";
 import { getAttemptOutline, hydrateAssessmentResult } from "@/lib/attempts";
 import type { AssessmentResult } from "@/lib/quiz";
 import { requireTestAdministrator } from "@/lib/session";
@@ -24,6 +25,12 @@ export default async function AttemptReportPrintPage({ params }: { params: Promi
     takerUsername: attempt.takerUsername,
     contributions: set.contributions,
   });
-  const { setLabel, disqualification, generalFeedback, examineeFeedback } = await getAttemptOutline(id);
-  return <PrintableAttemptReport result={result} outline={{ setLabel, disqualification, generalFeedback, examineeFeedback }} />;
+  const { disqualification, generalFeedback, examineeFeedback } = await getAttemptOutline(id);
+  return (
+    <PrintableAttemptReport
+      title={attemptReportTitle(set)}
+      result={result}
+      outline={{ disqualification, generalFeedback, examineeFeedback }}
+    />
+  );
 }
