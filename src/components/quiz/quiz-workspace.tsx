@@ -30,6 +30,7 @@ import { errorFromPayload, isOpenRouterError, OpenRouterError } from "@/lib/open
 import {
   draftHasAnswer,
   type AssessmentResult,
+  type AttemptOutline,
   type AttemptView,
   type DraftAnswer,
   type ExamineeFeedback,
@@ -289,9 +290,11 @@ function ResultSections({
   result,
   examineeFeedback,
   actions,
+  print = false,
 }: {
   result: AssessmentResult;
   actions?: ReactNode;
+  print?: boolean;
   examineeFeedback?: {
     commentsByQuestionId: Record<string, string>;
     submitted: boolean;
@@ -352,7 +355,7 @@ function ResultSections({
             <p className="eyebrow">Read-only review</p>
             <h2>Answers and feedback</h2>
           </div>
-          <div className="review-heading-side">
+          {!print && <div className="review-heading-side">
             <p>All submitted answers are locked.</p>
             <button
               className="collapse-button"
@@ -373,7 +376,7 @@ function ResultSections({
               <span className="collapse-chevron" aria-hidden="true" />
               {allCollapsed ? "Expand all" : "Collapse all"}
             </button>
-          </div>
+          </div>}
         </div>
         {result.questions.map((review, index) => (
           <article className="card review-card" key={review.questionId}>
@@ -389,7 +392,7 @@ function ResultSections({
               </span>
               <span className="review-card-actions">
                 <span>{Math.round(review.score * 10) / 10}%</span>
-                <button
+                {!print && <button
                   className="collapse-button"
                   type="button"
                   aria-expanded={!collapsedIds.has(review.questionId)}
@@ -401,7 +404,7 @@ function ResultSections({
                 >
                   <span className="collapse-chevron" aria-hidden="true" />
                   {collapsedIds.has(review.questionId) ? "Expand" : "Collapse"}
-                </button>
+                </button>}
               </span>
             </header>
             {!collapsedIds.has(review.questionId) && (
@@ -502,7 +505,11 @@ function ResultSections({
                     >
                       {examineeFeedback.label ?? "Your feedback on this question"}
                     </label>
-                    <textarea
+                    {print ? (
+                      <p className="printed-feedback" id={`examinee-feedback-${review.questionId}`}>
+                        {examineeFeedback.commentsByQuestionId[review.questionId]}
+                      </p>
+                    ) : <textarea
                       className="control"
                       id={`examinee-feedback-${review.questionId}`}
                       value={examineeFeedback.commentsByQuestionId[review.questionId] ?? ""}
@@ -519,7 +526,7 @@ function ResultSections({
                       onChange={(event) =>
                         examineeFeedback.onChange(review.questionId, event.target.value)
                       }
-                    />
+                    />}
                   </div>
                 )}
               </div>
@@ -528,6 +535,38 @@ function ResultSections({
         ))}
       </section>
     </>
+  );
+}
+
+export function PrintableAttemptReport({ result, outline }: {
+  result: AssessmentResult;
+  outline: Pick<AttemptOutline, "setLabel" | "disqualification" | "generalFeedback" | "examineeFeedback">;
+}) {
+  return (
+    <main className="attempt-print-report">
+      <header className="attempt-print-title">
+        <p className="eyebrow">Attempt report</p>
+        <h1>{outline.setLabel}</h1>
+        {outline.disqualification && <p>Disqualified · {outline.disqualification}</p>}
+      </header>
+      <ResultSections
+        result={result}
+        print
+        examineeFeedback={outline.examineeFeedback ? {
+          commentsByQuestionId: outline.examineeFeedback.commentsByQuestionId,
+          submitted: true,
+          loading: false,
+          label: "Examinee feedback on this question",
+          onChange: () => undefined,
+        } : undefined}
+      />
+      {outline.generalFeedback && (
+        <section className="card review-card">
+          <h2>Examinee feedback</h2>
+          <p className="printed-feedback">{outline.generalFeedback}</p>
+        </section>
+      )}
+    </main>
   );
 }
 

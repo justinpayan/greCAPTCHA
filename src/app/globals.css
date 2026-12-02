@@ -4609,6 +4609,21 @@ mark.evidence:focus-visible {
   display: none;
 }
 
+.attempt-print-report {
+  margin: 24px auto;
+  max-width: 850px;
+  padding: 0 20px;
+}
+
+.attempt-print-title {
+  margin-bottom: 16px;
+}
+
+.attempt-print-report .printed-feedback {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
 @media print {
   @page {
     margin: 16mm 15mm;
@@ -4648,6 +4663,43 @@ mark.evidence:focus-visible {
     max-width: none;
     margin: 0;
     padding: 0;
+  }
+
+  .attempt-print-report {
+    max-width: none;
+    margin: 0;
+    padding: 0;
+    color: black;
+    font-size: 11pt;
+    overflow-wrap: anywhere;
+  }
+
+  .attempt-print-report .card {
+    box-shadow: none;
+  }
+
+  .attempt-print-report .neutral-result {
+    break-inside: avoid;
+  }
+
+  .attempt-print-report .review-section,
+  .attempt-print-report .free-review,
+  .attempt-print-report .graded-criteria {
+    display: block;
+  }
+
+  .attempt-print-report .review-card,
+  .attempt-print-report .free-review > div,
+  .attempt-print-report .graded-criteria > li {
+    margin-bottom: 12px;
+  }
+
+  .attempt-print-report :is(h1, h2, h3, .criterion-head, .review-card-header) {
+    break-after: avoid;
+  }
+
+  .attempt-print-report .evidence-hint {
+    display: none;
   }
 
   .print-sheet {

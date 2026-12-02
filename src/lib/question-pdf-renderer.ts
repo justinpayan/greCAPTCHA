@@ -2,9 +2,19 @@ import "server-only";
 
 import { chromium } from "playwright-core";
 
-export async function renderQuestionPdfs(
+export function renderQuestionPdfs(
   ids: string[],
   withKey: boolean,
+  sessionCookie: string,
+  signal: AbortSignal,
+): Promise<Uint8Array[]> {
+  const paths = ids.map((id) => "/question-sets/" + encodeURIComponent(id) + "/print" + (withKey ? "?key=1" : ""));
+  return renderPrintPdfs(paths, ".print-sheet .print-question", sessionCookie, signal);
+}
+
+export async function renderPrintPdfs(
+  paths: string[],
+  readySelector: string,
   sessionCookie: string,
   signal: AbortSignal,
 ): Promise<Uint8Array[]> {
@@ -40,10 +50,9 @@ export async function renderQuestionPdfs(
     });
 
     const pdfs: Uint8Array[] = [];
-    for (const id of ids) {
+    for (const path of paths) {
       signal.throwIfAborted();
-      printUrl = origin + "/question-sets/" + encodeURIComponent(id) + "/print";
-      if (withKey) printUrl += "?key=1";
+      printUrl = origin + path;
       // Keep credentials server-side and send them only to the exact loopback print view.
       const response = await fetch(printUrl, {
         headers: { cookie: sessionCookie },
@@ -51,10 +60,10 @@ export async function renderQuestionPdfs(
         cache: "no-store",
         signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
       });
-      if (!response.ok) throw new Error("Could not load the question-set print view.");
+      if (!response.ok) throw new Error("Could not load the print view.");
       printDocument = await response.text();
       await page.goto(printUrl, { waitUntil: "load" });
-      await page.locator(".print-sheet .print-question").first().waitFor({ state: "visible" });
+      await page.locator(readySelector).first().waitFor({ state: "visible" });
       pdfs.push(
         await page.pdf({ format: "Letter", displayHeaderFooter: false, printBackground: true }),
       );

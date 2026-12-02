@@ -13,6 +13,18 @@ import { MAX_PDF_BYTES, MAX_PDF_LABEL, MAX_UPLOAD_BYTES, MAX_UPLOAD_LABEL } from
 import { userFacingMessage } from "@/lib/user-facing-error";
 
 export function AttemptJsonExport({ attemptId }: { attemptId: string }) {
+  return <AttemptExport attemptId={attemptId} format="JSON" />;
+}
+
+export function AttemptPdfExport({ attemptId, graded }: { attemptId: string; graded: boolean }) {
+  return <AttemptExport attemptId={attemptId} format="PDF" disabled={!graded} />;
+}
+
+function AttemptExport({ attemptId, format, disabled = false }: {
+  attemptId: string;
+  format: "JSON" | "PDF";
+  disabled?: boolean;
+}) {
   const [downloading, setDownloading] = useState(false);
   const [error, setError] = useState("");
 
@@ -20,7 +32,8 @@ export function AttemptJsonExport({ attemptId }: { attemptId: string }) {
     setDownloading(true);
     setError("");
     try {
-      const response = await fetch(`/api/attempts/${encodeURIComponent(attemptId)}/export`);
+      const path = `/api/attempts/${encodeURIComponent(attemptId)}/export`;
+      const response = await fetch(format === "PDF" ? path + "/pdf" : path);
       if (!response.ok) throw new Error((await response.json()).error ?? "Unable to export the attempt.");
       await downloadAttachment(response, "The download did not include an attempt filename.");
     } catch (caught) {
@@ -32,8 +45,10 @@ export function AttemptJsonExport({ attemptId }: { attemptId: string }) {
 
   return (
     <>
-      <button className="secondary" type="button" disabled={downloading} onClick={() => void download()}>
-        {downloading ? "Exporting…" : "Export JSON"}
+      <button className="secondary" type="button" disabled={disabled || downloading}
+        title={disabled ? "Grade this attempt to export its report." : undefined}
+        onClick={() => void download()}>
+        {downloading ? "Exporting…" : `Export ${format}`}
       </button>
       {error && <p className="error" role="alert">{error}</p>}
     </>

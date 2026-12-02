@@ -25,7 +25,7 @@ import {
 } from "@/lib/openrouter-browser-key";
 
 import { FixedRubricEditor, starterFixedRubric } from "@/components/fixed-rubric-editor";
-import { AttemptJsonExport } from "@/components/attempt-transfer";
+import { AttemptJsonExport, AttemptPdfExport } from "@/components/attempt-transfer";
 import { CodebaseField } from "@/components/codebase-field";
 import {
   createDefaultCodeBlocks,
@@ -2901,6 +2901,7 @@ export function ResearchCaptcha({
                                           : "Open"}
                                   </button>
                                   <AttemptJsonExport attemptId={entry.id} />
+                                  <AttemptPdfExport attemptId={entry.id} graded={entry.status === "graded"} />
                                   {/* An invitation generates a separate question set for each
                                       taker, so its overview (and print) belongs to the attempt;
                                       a shared set has its Overview button on the test itself. */}
