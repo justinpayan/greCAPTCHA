@@ -307,6 +307,7 @@ export function QuestionSetEditor({ overview, onSaved, onCancel }: {
   onSaved: (overview: QuestionSetOverview) => void;
   onCancel: () => void;
 }) {
+  const [name, setName] = useState(overview.name);
   const [original] = useState(() => overview.items.map(({ question }) => ({
     id: question.id, draft: draftFor(question),
   })));
@@ -317,7 +318,8 @@ export function QuestionSetEditor({ overview, onSaved, onCancel }: {
   useEffect(() => () => generation.current?.abort(), []);
   const [error, setError] = useState("");
   const [status, setStatus] = useState("");
-  const changed = items.length !== original.length || items.some((item, index) => item !== original[index]);
+  const nameChanged = name.trim() !== overview.name;
+  const questionsChanged = items.length !== original.length || items.some((item, index) => item !== original[index]);
   const busy = saving || generatingId !== undefined;
 
   async function generateRubric(id: string, draft: FreeResponseDraft) {
@@ -367,28 +369,33 @@ export function QuestionSetEditor({ overview, onSaved, onCancel }: {
     setSaving(true);
     setError("");
     try {
-      const questions = items.map(({ id, draft }, index) => {
+      const questions = questionsChanged ? items.map(({ id, draft }, index) => {
         const previous = original.find((item) => item.id === id);
         return JSON.stringify(previous?.draft) === JSON.stringify(draft) ? { id } : { id, changes: changesFor(draft, index) };
-      });
+      }) : undefined;
       const response = await fetch(`/api/question-sets/${encodeURIComponent(overview.id)}/questions`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ expectedRevision: overview.questionRevision, questions }),
+        body: JSON.stringify({ expectedRevision: overview.questionRevision, name: nameChanged ? name : undefined, questions }),
       });
       const payload = await response.json();
-      if (!response.ok) throw new Error(payload.error ?? "Unable to save questions.");
+      if (!response.ok) throw new Error(payload.error ?? "Unable to save the test.");
       onSaved(payload.overview);
     } catch (caught) {
-      setError(userFacingMessage(caught, "Unable to save questions."));
+      setError(userFacingMessage(caught, "Unable to save the test."));
     } finally {
       setSaving(false);
     }
   }
 
   return (
-    <section className="summary-list question-edit-fields" aria-label="Edit test questions">
+    <section className="summary-list question-edit-fields" aria-label="Edit test">
       <div className="list-toolbar"><h2>Edit test</h2><span>{items.length} questions</span></div>
+      <div className="field">
+        <label htmlFor="test-edit-name">Test name</label>
+        <input className="control" id="test-edit-name" value={name} maxLength={120}
+          placeholder={overview.paperName} disabled={busy} onChange={(event) => setName(event.target.value)} />
+      </div>
       {items.map(({ id, draft }, index) => (
         <article className="card summary-item question-edit-fields" key={id}>
           <div className="list-toolbar">
@@ -421,7 +428,7 @@ export function QuestionSetEditor({ overview, onSaved, onCancel }: {
       {error && <p className="error" role="alert">{error}</p>}
       <div className="list-toolbar-actions">
         <button className="secondary" type="button" onClick={onCancel} disabled={saving}>Cancel</button>
-        <button className="primary" type="button" onClick={() => void save()} disabled={busy || !changed}>
+        <button className="primary" type="button" onClick={() => void save()} disabled={busy || (!nameChanged && !questionsChanged)}>
           {saving ? "Saving…" : "Save test"}
         </button>
       </div>

@@ -55,11 +55,12 @@ export type QuestionChanges = z.infer<typeof editableFields>;
 
 const editRequest = z.object({
   expectedRevision: z.number().int().nonnegative(),
+  name: z.string().trim().max(120, "Test names are limited to 120 characters.").optional(),
   questions: z.array(z.object({
     id: z.string().min(1),
     changes: editableFields.optional(),
-  })).min(1, "Keep at least one question."),
-});
+  })).min(1, "Keep at least one question.").optional(),
+}).refine(({ name, questions }) => name !== undefined || questions !== undefined, "Nothing to update.");
 
 export class QuestionEditConflict extends Error {
   constructor() {
@@ -181,7 +182,7 @@ export function publishQuestionEdits(questionSetId: string, ownerUserId: string,
     const cards = rubricCards(set.configJson);
     const byId = new Map(original.map((question) => [question.id, question]));
     const used = new Set<string>();
-    const questions = parsed.data.questions.map(({ id, changes }, index) => {
+    const questions = parsed.data.questions?.map(({ id, changes }, index) => {
       const question = byId.get(id);
       if (!question || used.has(id)) throw new Error(`Question ${index + 1} is unknown or listed twice.`);
       used.add(id);
@@ -192,8 +193,11 @@ export function publishQuestionEdits(questionSetId: string, ownerUserId: string,
         throw error;
       }
     });
-    const questionsJson = JSON.stringify(questions);
-    if (questionsJson === set.questionsJson) return;
+    const name = parsed.data.name === undefined ? set.name : parsed.data.name || null;
+    if (!questions || isDeepStrictEqual(questions, original)) {
+      if (name !== set.name) tx.update(questionSets).set({ name }).where(eq(questionSets.id, set.id)).run();
+      return;
+    }
 
     const unpinned = and(eq(attempts.questionSetId, set.id), isNull(attempts.questionRevision));
     // Pin attempts that began before revision tracking, including an exam where the
@@ -217,7 +221,8 @@ export function publishQuestionEdits(questionSetId: string, ownerUserId: string,
         questionSetId: set.id, revision: set.questionRevision, questionsJson: set.questionsJson,
       }).run();
     }
-    tx.update(questionSets).set({ questionsJson, questionRevision: set.questionRevision + 1 })
+    tx.update(questionSets)
+      .set({ name, questionsJson: JSON.stringify(questions), questionRevision: set.questionRevision + 1 })
       .where(eq(questionSets.id, set.id)).run();
     tx.update(attempts).set({ questionOrderJson: JSON.stringify(questions.map(({ id }) => id)), currentIndex: 0 })
       .where(unpinned).run();

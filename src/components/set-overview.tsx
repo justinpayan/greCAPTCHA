@@ -135,13 +135,6 @@ function ItemDetail({ question }: { question: StoredQuestion }) {
   );
 }
 
-/**
- * A saved set's contents, readable without spending an attempt on it.
- *
- * Researcher-facing: it names each card and what each item probes, so it must not be on screen
- * while a participant is working. The rename lives here rather than as an inline edit in the list,
- * so renaming a set and seeing what is in it are the same act.
- */
 /** Whole minutes in the field, seconds in the data. Empty means no overall limit. */
 function limitToMinutes(seconds: number | null) {
   return seconds === null ? "" : String(Math.round(seconds / 60));
@@ -156,7 +149,6 @@ export function SetOverview({
 }: {
   overview: QuestionSetOverview;
   onSaved: (patch: {
-    name: string;
     overallTimeLimitSeconds: number | null;
     takerAllowlist: string[] | null;
   }) => void;
@@ -164,7 +156,6 @@ export function SetOverview({
   onBack: () => void;
   onImported: (questionSetId: string) => void;
 }) {
-  const [name, setName] = useState(overview.name);
   const [limitMinutes, setLimitMinutes] = useState(limitToMinutes(overview.overallTimeLimitSeconds));
   const [allowlistText, setAllowlistText] = useState(formatAllowlist(overview.takerAllowlist));
   const [saving, setSaving] = useState(false);
@@ -202,11 +193,10 @@ export function SetOverview({
 
   const warmups = overview.items.filter((item) => item.warmup).length;
   const savedMinutes = limitToMinutes(overview.overallTimeLimitSeconds);
-  const nameChanged = name !== overview.name;
   const limitChanged = limitMinutes.trim() !== savedMinutes;
   const nextLimitSeconds = limitMinutes.trim() ? Number(limitMinutes) * 60 : null;
   const allowlistChanged = allowlistText !== formatAllowlist(overview.takerAllowlist);
-  const changed = nameChanged || limitChanged || allowlistChanged;
+  const changed = limitChanged || allowlistChanged;
 
   /** Sends only the fields that changed, so saving one cannot clear the other. */
   async function save() {
@@ -215,11 +205,9 @@ export function SetOverview({
     setError("");
     try {
       const body: {
-        name?: string;
         overallTimeLimitSeconds?: number | null;
         allowlist?: string;
       } = {};
-      if (nameChanged) body.name = name;
       if (limitChanged) body.overallTimeLimitSeconds = nextLimitSeconds;
       if (allowlistChanged) body.allowlist = allowlistText;
 
@@ -231,7 +219,6 @@ export function SetOverview({
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.error ?? "Unable to update the set.");
 
-      const savedName = nameChanged ? (payload.name as string) : overview.name;
       const savedLimit = limitChanged
         ? (payload.overallTimeLimitSeconds as number | null)
         : overview.overallTimeLimitSeconds;
@@ -240,17 +227,11 @@ export function SetOverview({
         : overview.takerAllowlist;
       if (allowlistChanged) setAllowlistText(formatAllowlist(savedAllowlist));
       onSaved({
-        name: savedName,
         overallTimeLimitSeconds: savedLimit,
         takerAllowlist: savedAllowlist,
       });
 
       const notes: string[] = [];
-      if (nameChanged) {
-        notes.push(savedName ? "Name saved." : overview.materialKind === "code"
-          ? "Name cleared — the codebase's name is used instead."
-          : "Name cleared — the PDF filename is used instead.");
-      }
       if (limitChanged) {
         notes.push(
           savedLimit === null
@@ -294,7 +275,7 @@ export function SetOverview({
             apiKeyPayer={overview.apiKeyPayer}
             materialUploader={overview.materialUploader}
           />
-          <h1>{name.trim() || overview.paperName}</h1>
+          <h1>{overview.label}</h1>
           <div className="quiz-meta">
             {overview.paperName} · {overview.modelId} ·{" "}
             {overview.materialKind === "code"
@@ -319,21 +300,6 @@ export function SetOverview({
 
       <section className="card participant-link">
         <div className="form-grid">
-          <div className="field">
-            <label htmlFor="setName">Set name</label>
-            <input
-              className="control"
-              id="setName"
-              value={name}
-              maxLength={120}
-              placeholder={overview.paperName}
-              onChange={(event) => setName(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" && changed) void save();
-              }}
-            />
-          </div>
-
           <div className="field">
             <label htmlFor="setLimit">
               Overall time limit
@@ -405,7 +371,7 @@ export function SetOverview({
           {expanded.size > 0 && ` · ${expanded.size} expanded`}
         </span>
         <div className="list-toolbar-actions">
-          <button className="primary" type="button" disabled={overview.items.length === 0}
+          <button className="primary" type="button"
             onClick={() => { setStatus(""); setEditingQuestions(true); }}>
             Edit test
           </button>

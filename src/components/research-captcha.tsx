@@ -2083,19 +2083,20 @@ export function ResearchCaptcha({
         overview={setOverview}
         onQuestionsSaved={(updated) => {
           setSetOverview((current) => current?.id === updated.id
-            ? { ...current, items: updated.items, questionRevision: updated.questionRevision }
+            ? { ...current, name: updated.name, label: updated.label, items: updated.items, questionRevision: updated.questionRevision }
             : current);
+          setCreatedTests((current) => current.map((test) =>
+            test.id === updated.id ? { ...test, name: updated.label } : test,
+          ));
           void refreshCatalog();
         }}
         onImported={onAttemptImported}
-        onSaved={({ name, overallTimeLimitSeconds, takerAllowlist }) => {
+        onSaved={({ overallTimeLimitSeconds, takerAllowlist }) => {
           // Keep the open page and the list behind it in step without a refetch of either.
           setSetOverview((current) =>
             current
               ? {
                   ...current,
-                  name,
-                  label: name || current.paperName,
                   overallTimeLimitSeconds,
                   takerAllowlist,
                 }
@@ -2106,7 +2107,6 @@ export function ResearchCaptcha({
               test.id === setOverview.id
                 ? {
                     ...test,
-                    name: name || setOverview.paperName,
                     takerAllowlist,
                   }
                 : test,

@@ -79,7 +79,29 @@ function publish(id: string, body: unknown, token = owner.token) {
   }), { params: Promise.resolve({ id }) });
 }
 
-it("publishes edits, keeps the share link, and uses the original wording and key for started attempts", async () => {
+it("renames a test without publishing a question revision", async () => {
+  const id = "rename-test";
+  seedSet(id);
+  const rename = { expectedRevision: 0, name: "  Revised test  " };
+  expect((await publish(id, rename, other.token)).status).toBe(404);
+  expect((await getQuestionSetOverview(id, owner.id)).name).toBe("Editing fixture");
+
+  const response = await publish(id, rename);
+  expect(response.status).toBe(200);
+  expect(await response.json()).toMatchObject({
+    overview: { name: "Revised test", label: "Revised test", questionRevision: 0 },
+  });
+  expect((await getQuestionSetOverview(id, owner.id)).items.map(({ questionId }) => questionId))
+    .toEqual([choice.id, fill.id, free.id, removed.id]);
+
+  expect((await publish(id, { ...rename, name: "x".repeat(121) })).status).toBe(400);
+  expect((await publish(id, { ...rename, name: "Invalid edit", questions: [] })).status).toBe(400);
+  expect((await getQuestionSetOverview(id, owner.id)).name).toBe("Revised test");
+  const cleared = await publish(id, { ...rename, name: "" });
+  expect(await cleared.json()).toMatchObject({ overview: { name: "", label: "source.pdf", questionRevision: 0 } });
+});
+
+it("publishes title and question edits, keeps the share link, and uses the original wording and key for started attempts", async () => {
   const id = "edit-shared-set";
   seedSet(id);
   const share = await createQuestionSetShareLink(id, owner.id);
@@ -95,7 +117,7 @@ it("publishes edits, keeps the share link, and uses the original wording and key
   await submitAttempt(completed, "manual");
   const originalReport = await ensureGraded(completed, "unused");
 
-  const response = await publish(id, { expectedRevision: 0, questions: [
+  const response = await publish(id, { expectedRevision: 0, name: "Revised editing fixture", questions: [
     { id: free.id, changes: {
       type: free.type, prompt: "Compare $x^2$ and $y$.\nExplain your reasoning.",
       rubric: { summary: "New summary", criteria: [{ criterion: "New rule", points: 100, guidance: "New guidance" }] },
@@ -109,7 +131,7 @@ it("publishes edits, keeps the share link, and uses the original wording and key
   ] });
   expect(response.status, await response.clone().text()).toBe(200);
   const { overview } = await response.json() as { overview: Awaited<ReturnType<typeof getQuestionSetOverview>> };
-  expect(overview.questionRevision).toBe(1);
+  expect(overview).toMatchObject({ name: "Revised editing fixture", questionRevision: 1 });
   expect(overview.items.map(({ questionId }) => questionId)).toEqual(["free", "fill", "choice"]);
   expect(overview.items[1].question).toMatchObject({
     blanks: [{ id: "given-blank", answer: "New correct word", correctChoiceId: "d" }],
