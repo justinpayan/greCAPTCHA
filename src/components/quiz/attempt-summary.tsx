@@ -3,15 +3,16 @@
 import { useEffect, useState } from "react";
 
 import { Brand } from "@/components/brand";
-
-import { ParticipantId } from "@/components/participant-id";
+import { CostEstimateNotice, useGradingCostEstimate } from "@/components/cost-estimate-notice";
+import { OpenRouterKeyPanel } from "@/components/openrouter-key-panel";
 import { MathText } from "@/components/quiz/math-text";
 import {
-  CONDITION_LABELS,
-  FOREIGN_STRATUM_LABELS,
-  type AssessmentResult,
-  type AttemptOutline,
-} from "@/lib/quiz";
+  validateBrowserOpenRouterKey,
+  type KeySource,
+} from "@/lib/openrouter-browser-key";
+import { errorFromPayload, isOpenRouterError } from "@/lib/openrouter-errors";
+import type { AssessmentResult, AttemptOutline } from "@/lib/quiz";
+import { userFacingMessage } from "@/lib/user-facing-error";
 
 const TYPE_LABELS = {
   fill_blank: "Fill in the blank",
@@ -19,19 +20,7 @@ const TYPE_LABELS = {
   free_response: "Free response",
 } as const;
 
-function formatLimit(seconds: number | null) {
-  if (seconds === null) return "untimed";
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.floor(seconds / 60);
-  const rest = seconds % 60;
-  return rest ? `${minutes}m ${rest}s` : `${minutes}m`;
-}
-
-/**
- * Researcher-facing plan of an attempt, shown before the assessment is handed over. It
- * carries card names and generated item descriptions, so it must never be on screen while
- * the participant is working.
- */
+/** Public-demo overview shown before an account owner opens or resumes an attempt. */
 export function AttemptSummary({
   outline,
   onStart,
@@ -39,65 +28,82 @@ export function AttemptSummary({
   onBack,
 }: {
   outline: AttemptOutline;
-  /**
-   * Hands the attempt over rather than opening it here. The caller decides between the landing
-   * page and resuming mid-question, so pressing Start does not itself begin question one's
-   * clock — the participant does, from the landing page.
-   */
   onStart: (attemptId: string) => Promise<void> | void;
   onResult: (result: AssessmentResult) => void;
   onBack: () => void;
 }) {
   const [working, setWorking] = useState(false);
   const [error, setError] = useState("");
-  const [copied, setCopied] = useState(false);
-  const [participantLink, setParticipantLink] = useState("");
-  // The outline is re-fetched every time this page opens, so props are a fresh starting point.
-  const [linkEnabled, setLinkEnabled] = useState(outline.linkEnabled);
-  const [linkWorking, setLinkWorking] = useState(false);
-
-  // Built in the browser so the host matches however this deployment is reached.
-  useEffect(() => {
-    const origin = outline.participantBaseUrl || window.location.origin;
-    setParticipantLink(`${origin}/attempt/${outline.attemptId}`);
-  }, [outline.attemptId, outline.participantBaseUrl]);
-
-  async function copyLink() {
-    try {
-      await navigator.clipboard.writeText(participantLink);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 2000);
-    } catch {
-      setError("Could not copy automatically — select the link and copy it manually.");
-    }
-  }
-
-  /**
-   * Opens or closes the link. Closing takes effect at the participant's next request, so it
-   * also stops a session that is already running.
-   */
-  async function toggleLink() {
-    const next = !linkEnabled;
-    setLinkWorking(true);
-    setError("");
-    try {
-      const response = await fetch(`/api/attempts/${outline.attemptId}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ linkEnabled: next }),
-      });
-      const payload = await response.json();
-      if (!response.ok) throw new Error(payload.error ?? "Unable to update the link.");
-      setLinkEnabled(payload.linkEnabled as boolean);
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Unable to update the link.");
-    } finally {
-      setLinkWorking(false);
-    }
-  }
+  // OpenRouter problems, shown under the key controls when this attempt is graded with the
+  // examinee's own key.
+  const [keyError, setKeyError] = useState("");
+  const [apiKey, setApiKey] = useState("");
+  const [keySource, setKeySource] = useState<KeySource>("paste");
+  const [browserKeyAvailable, setBrowserKeyAvailable] = useState<boolean | null>(null);
+  const [creatorCredentialAvailability, setCreatorCredentialAvailability] = useState<
+    "checking" | "available" | "unavailable" | "unknown"
+  >("checking");
+  const takerPaysForGrading =
+    !outline.imported && outline.apiKeyPayer === "taker" && outline.gradable && !outline.graded;
+  const gradingEstimate = useGradingCostEstimate(outline.attemptId, takerPaysForGrading);
 
   const started = outline.answeredCount > 0;
   const complete = outline.graded || outline.gradable;
+  useEffect(() => {
+    if (outline.imported || outline.apiKeyPayer !== "creator" || !outline.gradable || outline.graded) return;
+    let active = true;
+    setCreatorCredentialAvailability("checking");
+    void fetch("/api/openrouter/credential", { cache: "no-store" })
+      .then(async (response) => {
+        const status = (await response.json()) as
+          | { connected: false }
+          | { connected: true; expiresAt: string };
+        if (!response.ok) throw new Error("Unable to load OpenRouter status.");
+        if (!active) return;
+        const available =
+          status.connected && new Date(status.expiresAt).getTime() > Date.now();
+        setCreatorCredentialAvailability(available ? "available" : "unavailable");
+      })
+      .catch(() => {
+        if (active) setCreatorCredentialAvailability("unknown");
+      });
+    return () => {
+      active = false;
+    };
+  }, [outline.apiKeyPayer, outline.gradable, outline.graded, outline.imported]);
+
+  const awaitingEvaluationHint =
+    outline.imported
+      ? "Grade this attempt using your saved API key for the test’s configured model."
+      : outline.apiKeyPayer === "creator"
+      ? creatorCredentialAvailability === "available"
+        ? "Your saved OpenRouter API key is ready. Run the evaluation."
+        : creatorCredentialAvailability === "unavailable"
+          ? "Reconnect your OpenRouter API key under API Access on the dashboard, then run the evaluation."
+          : creatorCredentialAvailability === "checking"
+            ? "Checking your saved OpenRouter API access…"
+            : "Run the evaluation using the OpenRouter API key configured under API Access."
+      : apiKey.trim()
+        ? "Your OpenRouter API key is ready. Run the evaluation."
+        : browserKeyAvailable
+          ? "A connected OpenRouter API key is available below. Select “Use this key,” then run the evaluation."
+          : browserKeyAvailable === null
+            ? "Checking for a connected OpenRouter API key…"
+            : "Connect with OpenRouter or paste an API key below, then run the evaluation.";
+  const feedbackCommentCount = outline.examineeFeedback
+    ? Object.keys(outline.examineeFeedback.commentsByQuestionId).length
+    : 0;
+  const actionLabel = working
+    ? complete
+      ? outline.imported && !outline.graded ? "Grading…" : "Loading results…"
+      : "Opening…"
+    : outline.graded
+      ? "Show results"
+      : outline.gradable
+        ? outline.imported ? "Grade" : "Run evaluation"
+        : started
+          ? "Resume attempt"
+          : "Start attempt";
 
   async function beginOrResume() {
     setWorking(true);
@@ -105,7 +111,7 @@ export function AttemptSummary({
     try {
       await onStart(outline.attemptId);
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Unable to open the attempt.");
+      setError(userFacingMessage(caught, "Unable to open the attempt."));
     } finally {
       setWorking(false);
     }
@@ -114,55 +120,78 @@ export function AttemptSummary({
   async function showGrading() {
     setWorking(true);
     setError("");
+    setKeyError("");
     try {
-      const response = await fetch(`/api/attempts/${outline.attemptId}/outline`, {
-        method: "POST",
-      });
+      const response = outline.graded
+        ? await fetch(`/api/attempts/${outline.attemptId}/grading`, {
+            cache: "no-store",
+          })
+        : outline.imported
+          ? await fetch(`/api/attempts/${outline.attemptId}/owner-grade`, { method: "POST" })
+          : await (async () => {
+            const keyForJob =
+              outline.apiKeyPayer === "taker"
+                ? keySource === "oauth"
+                  ? (await validateBrowserOpenRouterKey()).key
+                  : apiKey
+                : "";
+            return fetch(`/api/attempts/${outline.attemptId}/outline`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ openrouterApiKey: keyForJob, keySource }),
+            });
+          })();
       const payload = await response.json();
-      if (!response.ok) throw new Error(payload.error ?? "Unable to grade the attempt.");
-      onResult(payload.result as AssessmentResult);
+      if (!response.ok) throw errorFromPayload(payload, "Unable to grade the attempt.");
+      if (!outline.graded && keySource === "paste") setApiKey("");
+      if (payload.result) {
+        onResult(payload.result as AssessmentResult);
+        return;
+      }
+      while (true) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1_000));
+        const poll = await fetch(`/api/attempts/${outline.attemptId}/grading`, {
+          cache: "no-store",
+        });
+        const status = await poll.json();
+        if (!poll.ok) throw errorFromPayload(status, "Unable to check grading.");
+        if (status.status === "failed") throw errorFromPayload(status, "Grading failed.");
+        if (status.result) {
+          onResult(status.result as AssessmentResult);
+          return;
+        }
+      }
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Unable to grade the attempt.");
+      const message = userFacingMessage(caught, "Unable to grade the attempt.");
+      // The key panel is only on screen for a conference attempt that still needs grading.
+      const panelShown = takerPaysForGrading;
+      if (isOpenRouterError(caught) && panelShown) setKeyError(message);
+      else setError(message);
     } finally {
       setWorking(false);
     }
   }
 
   return (
-    <main className="app-shell">
+    <main className="app-shell dashboard-shell">
       <Brand onHome={onBack} />
 
       <header className="quiz-header sequential-header">
         <div>
-          <p className="eyebrow">Assessment plan</p>
           <h1>{outline.setLabel}</h1>
+          {outline.disqualification && <p role="status">Disqualified · {outline.disqualification}</p>}
           <div className="quiz-meta">
             {/* Only worth showing when the set was named, otherwise it repeats the title. */}
             {outline.setLabel !== outline.paperName && `${outline.paperName} · `}
             {outline.modelId}
           </div>
-        </div>
-        {/*
-          One element in the header's second column. Adding the experiment badge as a third
-          child of a two-column grid pushed the progress onto an implicit row inside the wide
-          left column, where it read as misaligned rather than top-right.
-        */}
-        <div className="summary-header-side">
-          {/* Which block of whose session this is, so the right one is handed over. */}
-          {outline.experiment && (
-            <div className="summary-experiment">
-              <ParticipantId id={outline.experiment.participantId} />
-              <span className="pill">
-                Block {outline.experiment.blockPosition} ·{" "}
-                {CONDITION_LABELS[outline.experiment.condition]}
-              </span>
-              {outline.experiment.condition === "foreign" && (
-                <span className="catalog-meta">
-                  {FOREIGN_STRATUM_LABELS[outline.experiment.foreignStratum].toLowerCase()}
-                </span>
-              )}
-            </div>
+          {outline.takerUsername && (
+            <p className="completed-by">
+              Completed by <strong>{outline.takerUsername}</strong>
+            </p>
           )}
+        </div>
+        <div className="summary-header-side">
           <div className="sequence-status">
             <div className="sequence-progress">
               {outline.answeredCount} of {outline.totalQuestions} answered
@@ -175,48 +204,85 @@ export function AttemptSummary({
         </div>
       </header>
 
-      <p className="lede summary-notice">
-        This page is for the researcher. It names each item and what it probes, so do not
-        leave it on screen once the assessment is handed over.
-      </p>
-
-      {!outline.graded && (
-        <section className="card participant-link">
-          <div className="field">
-            <label htmlFor="participantLink">Participant link</label>
-            <div className="participant-link-row">
-              <input
-                className="control"
-                id="participantLink"
-                value={participantLink}
-                readOnly
-                onFocus={(event) => event.currentTarget.select()}
-              />
-              <button className="secondary" type="button" onClick={copyLink}>
-                {copied ? "Copied" : "Copy"}
-              </button>
-            </div>
-            <div className="link-state-row">
-              <span className={`link-state ${linkEnabled ? "open" : "closed"}`}>
-                {linkEnabled ? "Enabled" : "Disabled"}
-              </span>
-              <button
-                className={`secondary ${linkEnabled ? "danger" : ""}`}
-                type="button"
-                disabled={linkWorking}
-                onClick={() => void toggleLink()}
-              >
-                {linkWorking ? "Saving…" : linkEnabled ? "Disable link" : "Enable link"}
-              </button>
-            </div>
-            <small>
-              {linkEnabled
-                ? "Anyone holding this link can answer the attempt right now, with no password. Disable it when the session ends."
-                : "Safe to send now: whoever opens it sees a “not open yet” page until you enable the link. Enable it when the session starts."}{" "}
-              The button at the bottom of this page works either way, for in-person sessions.
-            </small>
+      {/* Status, tested material, and examinee feedback share one card, divided into sections. */}
+      <section className="card report-card">
+        {outline.generalFeedback && <p>Assessment feedback · {outline.generalFeedback}</p>}
+        <div className="attempt-start-row">
+          <div>
+            <strong>
+              {outline.graded
+                ? "Completed attempt"
+                : outline.gradable
+                  ? "Awaiting evaluation"
+                : started
+                  ? "Continue where you left off"
+                  : "Attempt not yet started"}
+            </strong>
+            <p className="hint">
+              {complete
+                ? outline.graded
+                  ? "Open the completed attempt to see its score and question-by-question results."
+                  : awaitingEvaluationHint
+                : "Open the attempt when you are ready. Timing begins after you confirm on the start screen."}
+            </p>
           </div>
-        </section>
+          <button
+            className="primary"
+            type="button"
+            disabled={
+              working ||
+              (takerPaysForGrading && !apiKey)
+            }
+            onClick={complete ? showGrading : beginOrResume}
+          >
+            {actionLabel}
+          </button>
+        </div>
+
+        <div className="report-card-section">
+          <p className="eyebrow">What material was tested?</p>
+          <p className="report-contributions">
+            {outline.contributions.trim()
+              ? outline.contributions
+              : "No test-scope statement was provided, so questions covered the whole manuscript."}
+          </p>
+        </div>
+
+        {outline.examineeFeedback && (
+          <div className="report-card-section">
+            <p className="eyebrow">Examinee feedback</p>
+            <h2>
+              Submitted {new Date(outline.examineeFeedback.submittedAt).toLocaleString()}
+            </h2>
+            <p>
+              {feedbackCommentCount > 0
+                ? `${feedbackCommentCount} question ${
+                    feedbackCommentCount === 1 ? "comment" : "comments"
+                  } submitted below.`
+                : "The examinee submitted without comments."}
+            </p>
+            <p className="hint">This feedback is locked and cannot be edited.</p>
+          </div>
+        )}
+      </section>
+
+      {takerPaysForGrading && (
+        <OpenRouterKeyPanel
+          estimate={
+            gradingEstimate && (
+              <CostEstimateNotice estimate={gradingEstimate} includeGeneration={false} />
+            )
+          }
+          apiKey={apiKey}
+          source={keySource}
+          error={keyError}
+          onAvailabilityChange={setBrowserKeyAvailable}
+          onChange={(nextKey, nextSource) => {
+            setApiKey(nextKey);
+            setKeySource(nextSource);
+            setKeyError("");
+          }}
+        />
       )}
 
       <section className="summary-list">
@@ -232,9 +298,8 @@ export function AttemptSummary({
               <span className={`type-chip type-${item.type}`}>{TYPE_LABELS[item.type]}</span>
               {item.blockName && <span className="summary-block">{item.blockName}</span>}
               {item.warmup && <span className="pill">Warm-up</span>}
-              <span className="summary-limit">{formatLimit(item.timeLimitSeconds)}</span>
               <span className={`summary-state ${item.answered ? "done" : ""}`}>
-                {item.answered ? "Answered" : "Pending"}
+                {item.answered ? "Answered" : outline.imported ? "Unanswered" : "Pending"}
               </span>
             </div>
             <p className="summary-description">
@@ -244,6 +309,12 @@ export function AttemptSummary({
                 "No description was generated for this item."
               )}
             </p>
+            {outline.examineeFeedback?.commentsByQuestionId[item.questionId] && (
+              <div className="summary-question-feedback">
+                <span className="review-label">Examinee feedback</span>
+                <p>{outline.examineeFeedback.commentsByQuestionId[item.questionId]}</p>
+              </div>
+            )}
           </article>
         ))}
       </section>
@@ -255,35 +326,8 @@ export function AttemptSummary({
       )}
 
       <div className="quiz-actions sequential-actions">
-        <span className="hint">
-          {complete
-            ? outline.graded
-              ? "This attempt is graded. Its answers are locked."
-              : "Every question is answered. Grading has not run yet."
-            : started
-              ? "Answered questions stay locked; the assessment resumes at the next one."
-              : "Opens on a landing page. Timing starts when the participant presses Start."}
-        </span>
         <button className="secondary" type="button" disabled={working} onClick={onBack}>
           Back to dashboard
-        </button>
-        <button
-          className="primary"
-          type="button"
-          disabled={working}
-          onClick={complete ? showGrading : beginOrResume}
-        >
-          {working
-            ? complete
-              ? "Loading results…"
-              : "Opening…"
-            : outline.graded
-              ? "Show results"
-              : outline.gradable
-                ? "Grade and show results"
-                : started
-                  ? "Resume assessment"
-                  : "Start assessment"}
         </button>
       </div>
     </main>

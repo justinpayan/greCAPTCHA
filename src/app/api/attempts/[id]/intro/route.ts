@@ -1,15 +1,17 @@
 import { NextResponse } from "next/server";
 
+import { isAssessmentNotAllowedError } from "@/lib/allowlist";
 import { AttemptClosedError, requireOpenAttempt } from "@/lib/attempt-access";
 import { getAttemptIntro } from "@/lib/attempts";
+import { publicErrorMessage } from "@/lib/user-facing-error";
 
 export const runtime = "nodejs";
 
 /**
  * Facts for the landing page that precedes a question set.
  *
- * Participant-facing, and the one attempt endpoint that reads without serving: it stamps no
- * clock, so the first question's timer starts on Start rather than on page load. It carries no
+ * Participant-facing, and the one attempt endpoint that reads without serving: it records no
+ * question-open duration, so timing starts on Start rather than on page load. It carries no
  * card names, descriptions or warm-up flags — `/outline` is the researcher's view and stays
  * behind the password.
  *
@@ -22,16 +24,28 @@ export async function GET(
 ) {
   try {
     const { id } = await context.params;
-    await requireOpenAttempt(id);
+    await requireOpenAttempt(id, { allowUnclaimed: true });
     return NextResponse.json({ intro: await getAttemptIntro(id) });
   } catch (error) {
-    if (error instanceof AttemptClosedError) {
+    if (isAssessmentNotAllowedError(error)) {
       return NextResponse.json(
-        { error: error.message, locked: true, paused: error.paused },
+        { error: error.message, notAllowed: true, username: error.username },
         { status: 403 },
       );
     }
-    const message = error instanceof Error ? error.message : "Unable to open this assessment.";
+    if (error instanceof AttemptClosedError) {
+      return NextResponse.json(
+        {
+          error: error.message,
+          locked: true,
+          paused: error.paused,
+          expired: error.expired,
+          claimed: error.claimed,
+        },
+        { status: 403 },
+      );
+    }
+    const message = publicErrorMessage(error, "Unable to open this assessment.");
     return NextResponse.json(
       { error: message },
       { status: message === "Attempt not found." ? 404 : 400 },

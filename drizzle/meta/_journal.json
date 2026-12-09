@@ -78,6 +78,202 @@
       "when": 1787442258047,
       "tag": "0010_illegal_iron_monger",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1789680176267,
+      "tag": "0011_vengeful_the_phantom",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1789681612353,
+      "tag": "0012_far_kulan_gath",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "6",
+      "when": 1789681848194,
+      "tag": "0013_dapper_lorna_dane",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "6",
+      "when": 1789696432322,
+      "tag": "0014_small_gravity",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "6",
+      "when": 1789696973744,
+      "tag": "0015_overjoyed_scarlet_spider",
+      "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "6",
+      "when": 1789757735655,
+      "tag": "0016_daily_chronomancer",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "6",
+      "when": 1789758535015,
+      "tag": "0017_rich_vengeance",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "6",
+      "when": 1789758619507,
+      "tag": "0018_true_toro",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "6",
+      "when": 1790277919742,
+      "tag": "0019_white_squadron_sinister",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "6",
+      "when": 1790281612434,
+      "tag": "0020_lame_screwball",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "6",
+      "when": 1790284288488,
+      "tag": "0021_true_smasher",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "6",
+      "when": 1790284408428,
+      "tag": "0022_true_magik",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "6",
+      "when": 1790287413675,
+      "tag": "0023_slimy_lady_ursula",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "6",
+      "when": 1790623365676,
+      "tag": "0024_pdf_title",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "6",
+      "when": 1790631053741,
+      "tag": "0025_add_workflow_dimensions",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "6",
+      "when": 1790631099048,
+      "tag": "0026_remove_legacy_workflow_type",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "6",
+      "when": 1790719464141,
+      "tag": "0027_taker_allowlist",
+      "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "6",
+      "when": 1791839282761,
+      "tag": "0028_grading_instructions",
+      "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "6",
+      "when": 1794427315133,
+      "tag": "0029_seb_proctoring",
+      "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "6",
+      "when": 1794434439640,
+      "tag": "0030_seb_finished",
+      "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "6",
+      "when": 1794526874749,
+      "tag": "0031_code_material",
+      "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "6",
+      "when": 1794605736578,
+      "tag": "0032_institution_endpoints",
+      "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "6",
+      "when": 1794941309889,
+      "tag": "0033_account_security",
+      "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "6",
+      "when": 1794942644406,
+      "tag": "0034_retained_submissions",
+      "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "6",
+      "when": 1794942662856,
+      "tag": "0035_retained_feedback",
+      "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "6",
+      "when": 1794947207806,
+      "tag": "0036_passkeys",
+      "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "6",
+      "when": 1796141730910,
+      "tag": "0037_editable_question_sets",
+      "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "6",
+      "when": 1796146922668,
+      "tag": "0038_imported_attempts",
+      "breakpoints": true
     }
   ]
 }

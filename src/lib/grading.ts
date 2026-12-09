@@ -4,29 +4,42 @@ import { and, eq } from "drizzle-orm";
 
 import { db } from "@/db";
 import { attemptAnswers, attempts } from "@/db/schema";
-import { attemptPaperLabel, buildResult, loadAttemptContext } from "@/lib/attempts";
+import { buildResult, hydrateAssessmentResult, loadAttemptContext } from "@/lib/attempts";
 import { backupInBackground } from "@/lib/backup";
-import { gradeFreeResponseBlock } from "@/lib/openrouter";
-import type { AssessmentResult, StoredFreeResponseQuestion } from "@/lib/quiz";
+import { locateEvidence } from "@/lib/evidence";
+import { parseBundle } from "@/lib/code-bundle";
+import { type GenerationMaterial, gradeFreeResponseBlock } from "@/lib/openrouter";
+import { readManuscript } from "@/lib/manuscripts";
+import { type AssessmentResult, endpointOf, type PdfEngine, type StoredFreeResponseQuestion } from "@/lib/quiz";
 
 /**
  * Grades every free-response block, writes the assessment result, and marks the attempt
  * graded. Reachable from the final answer submission and from the summary page, so an
  * attempt whose grading call failed can be finalized without re-answering anything.
  */
-export async function finalizeAttempt(input: Awaited<ReturnType<typeof loadAttemptContext>>) {
+async function finalizeAttempt(
+  input: Awaited<ReturnType<typeof loadAttemptContext>>,
+  credential: string | (() => Promise<string>),
+  canCommit: () => boolean,
+) {
   const allAnswers = await db
     .select()
     .from(attemptAnswers)
     .where(eq(attemptAnswers.attemptId, input.attempt.id));
 
   const answerByQuestion = new Map(allAnswers.map((answer) => [answer.questionId, answer]));
+  if (input.order.some((questionId) => !answerByQuestion.get(questionId)?.submittedAt)) {
+    throw new Error("The attempt still has unanswered questions.");
+  }
+  const updatedAnswers = new Map<string, { score: number; feedbackJson: string }>();
   const freeByBlock = new Map<string, StoredFreeResponseQuestion[]>();
   for (const question of input.questions) {
     if (question.type !== "free_response") continue;
     freeByBlock.set(question.blockId, [...(freeByBlock.get(question.blockId) ?? []), question]);
   }
 
+  let material: GenerationMaterial | undefined;
+  let apiKey: string | undefined;
   for (const blockQuestions of freeByBlock.values()) {
     // A skipped question, or one the overall budget never reached, already holds its score and
     // feedback, so it is withheld from the grader: an empty response marked against a rubric is
@@ -37,6 +50,19 @@ export async function finalizeAttempt(input: Awaited<ReturnType<typeof loadAttem
       return !answer?.skipped && !answer?.timedOut;
     });
     if (questions.length === 0) continue;
+    apiKey ??= typeof credential === "function" ? await credential() : credential;
+    // Read once, on the first block that needs grading: graded against the same stored material
+    // the questions were generated from.
+    material ??=
+      input.set.materialKind === "code"
+        ? { kind: "code", bundle: parseBundle(readManuscript(input.set.id, "code")) }
+        : {
+            kind: "pdf",
+            file: new File([new Uint8Array(readManuscript(input.set.id))], input.set.paperName, {
+              type: "application/pdf",
+            }),
+            pdfEngine: input.set.pdfEngine as PdfEngine,
+          };
 
     const responses: Record<string, string> = {};
     for (const question of questions) {
@@ -46,55 +72,76 @@ export async function finalizeAttempt(input: Awaited<ReturnType<typeof loadAttem
         : "";
     }
     const grades = await gradeFreeResponseBlock({
+      apiKey,
       modelId: input.set.modelId,
+      material,
       questions,
       answers: responses,
+      gradingInstructions: input.set.gradingInstructions ?? "",
+      endpoint: endpointOf(input.set),
     });
     // Only apply grades for questions actually sent. A model that echoes an ID it was not
     // given must not be able to overwrite a skipped question's score.
     const gradable = new Set(questions.map((question) => question.id));
     for (const grade of grades.grades) {
       if (!gradable.has(grade.questionId)) continue;
-      await db
-        .update(attemptAnswers)
-        .set({
-          score: grade.score,
-          feedbackJson: JSON.stringify({ feedback: grade.feedback }),
-        })
-        .where(
-          and(
-            eq(attemptAnswers.attemptId, input.attempt.id),
-            eq(attemptAnswers.questionId, grade.questionId),
-          ),
-        )
-        .run();
+      const response = responses[grade.questionId] ?? "";
+      // The score is the rubric's own arithmetic: points awarded across its criteria, which
+      // total 100, rather than a separate number the model might not reconcile with them.
+      const awarded = grade.criteria.reduce((sum, entry) => sum + entry.pointsAwarded, 0);
+      const score = Math.round(Math.min(Math.max(awarded, 0), 100) * 10) / 10;
+      updatedAnswers.set(grade.questionId, {
+        score,
+        feedbackJson: JSON.stringify({
+          feedback: grade.feedback,
+          criteria: grade.criteria.map((entry) => ({
+            criterionIndex: entry.criterionIndex,
+            awarded: entry.pointsAwarded,
+            justification: entry.justification,
+            // Located once, here, as ranges of the response the participant wrote.
+            spans: locateEvidence(response, entry.evidence),
+          })),
+        }),
+      });
     }
   }
 
-  const gradedAnswers = await db
-    .select()
-    .from(attemptAnswers)
-    .where(eq(attemptAnswers.attemptId, input.attempt.id));
   const result = buildResult({
     attemptId: input.attempt.id,
     questionSetId: input.set.id,
-    // Neutral inside an experiment, so the stored result and the payload the participant
-    // receives at the end of a block cannot name the paper.
-    paperName: await attemptPaperLabel(input.attempt, input.set.paperName),
+    takerUsername: input.attempt.takerUsername,
+    paperName: input.set.paperName,
+    materialKind: input.set.materialKind === "code" ? "code" : "pdf",
+    contributions: input.set.contributions,
     order: input.order,
     questions: input.questions,
-    answers: gradedAnswers,
+    answers: allAnswers.map((answer) => ({ ...answer, ...updatedAnswers.get(answer.questionId) })),
   });
-  await db
-    .update(attempts)
-    .set({
+  // Publish the report and its question marks together, after every block succeeds.
+  db.transaction((tx) => {
+    const current = tx.select().from(attempts).where(eq(attempts.id, input.attempt.id)).get();
+    const answerIds = tx.select({ id: attemptAnswers.id }).from(attemptAnswers)
+      .where(eq(attemptAnswers.attemptId, input.attempt.id)).all();
+    const savedIds = new Set(allAnswers.map(({ id }) => id));
+    if (!canCommit() || current?.status !== input.attempt.status ||
+        current.gradingJson !== input.attempt.gradingJson ||
+        current.completedAt !== input.attempt.completedAt ||
+        answerIds.length !== savedIds.size || answerIds.some(({ id }) => !savedIds.has(id))) {
+      throw new Error("The attempt changed while grading. Open the current attempt to continue.");
+    }
+    for (const [questionId, grade] of updatedAnswers) {
+      tx.update(attemptAnswers).set(grade).where(and(
+        eq(attemptAnswers.attemptId, input.attempt.id),
+        eq(attemptAnswers.questionId, questionId),
+      )).run();
+    }
+    tx.update(attempts).set({
       status: "graded",
       score: result.overallScore,
       gradingJson: JSON.stringify(result),
-      completedAt: new Date().toISOString(),
-    })
-    .where(eq(attempts.id, input.attempt.id))
-    .run();
+      completedAt: input.attempt.completedAt ?? new Date().toISOString(),
+    }).where(eq(attempts.id, input.attempt.id)).run();
+  }, { behavior: "immediate" });
 
   // A completed submission is the point at which there is new data worth losing, so it is also
   // the point to back up. Deliberately not awaited: the participant sees their result without
@@ -106,20 +153,19 @@ export async function finalizeAttempt(input: Awaited<ReturnType<typeof loadAttem
 
 
 /** Runs grading if needed, or returns the stored result when the attempt is already graded. */
-export async function ensureGraded(attemptId: string): Promise<AssessmentResult> {
+export async function ensureGraded(
+  attemptId: string,
+  credential: string | (() => Promise<string>),
+  { regrade = false, canCommit = () => true }: { regrade?: boolean; canCommit?: () => boolean } = {},
+): Promise<AssessmentResult> {
   const quiz = await loadAttemptContext(attemptId);
-  if (quiz.attempt.status === "graded" && quiz.attempt.gradingJson) {
-    return JSON.parse(quiz.attempt.gradingJson) as AssessmentResult;
+  if (regrade && quiz.attempt.status !== "graded") throw new Error("Only graded attempts can be regraded.");
+  if (!regrade && quiz.attempt.status === "graded" && quiz.attempt.gradingJson) {
+    const result = JSON.parse(quiz.attempt.gradingJson) as AssessmentResult;
+    return hydrateAssessmentResult(result, {
+      takerUsername: quiz.attempt.takerUsername,
+      contributions: quiz.set.contributions,
+    });
   }
-  const answers = await db
-    .select()
-    .from(attemptAnswers)
-    .where(eq(attemptAnswers.attemptId, attemptId));
-  const submitted = new Set(
-    answers.filter((answer) => answer.submittedAt).map((answer) => answer.questionId),
-  );
-  if (quiz.order.some((questionId) => !submitted.has(questionId))) {
-    throw new Error("The attempt still has unanswered questions.");
-  }
-  return finalizeAttempt(quiz);
+  return finalizeAttempt(quiz, credential, canCommit);
 }

@@ -21,7 +21,12 @@ function stamp() {
 /** One line for a request arriving at the server, with what the gate decided about it. */
 export function logIncoming(method: string, pathname: string, outcome: string) {
   if (!requestLoggingOn) return;
-  console.log(`${stamp()}  in   ${method.padEnd(6)} ${pathname}  → ${outcome}`);
+  const redacted = pathname
+    .replace(/(\/attempt\/)[^/]+/g, "$1[id]")
+    .replace(/(\/(?:take|invite|conference)\/)[^/]+/g, "$1[token]")
+    .replace(/(\/api\/(?:attempts|jobs|question-sets)\/)[^/]+/g, "$1[id]")
+    .replace(/(\/api\/(?:invitations|conference)\/)[^/]+/g, "$1[token]");
+  console.log(`${stamp()}  in   ${method.padEnd(6)} ${redacted}  → ${outcome}`);
 }
 
 /** One line for a call the server makes out, timed, with no body either way. */

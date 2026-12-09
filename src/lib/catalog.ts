@@ -1,31 +1,68 @@
 import "server-only";
 
-import { and, count, desc, eq, inArray, isNotNull, or } from "drizzle-orm";
+import { and, count, desc, eq, inArray, isNotNull, ne, sql } from "drizzle-orm";
 
 import { db } from "@/db";
-import { attemptAnswers, attempts, experiments, questionSets } from "@/db/schema";
+import { attemptAnswers, attempts, conferenceSubmissions, jobs, questionSets, studyTemplates } from "@/db/schema";
+import { readStoredAllowlist, serializeAllowlist } from "@/lib/allowlist";
+import { manuscriptPath } from "@/lib/manuscripts";
+import { questionRubricSettings, rubricCards } from "@/lib/question-rubric-settings";
+import { queueFileDeletions, queueJobFileDeletions, runFileCleanup } from "@/lib/account-deletion";
 import {
   isWarmup,
+  isInvitationTemplate,
+  materialKindOf,
   questionBlockName,
-  questionTimeLimit,
-  type AttemptCondition,
+  withoutGeneratedFixedRubricAdditions,
+  type ApiKeyPayer,
   type AttemptListEntry,
+  type CreatedTestEntry,
+  type MaterialUploader,
   type QuestionSetListEntry,
   type QuestionSetOverview,
+  type StudyTemplateConfig,
   type StoredQuestion,
 } from "@/lib/quiz";
 
 const LIST_LIMIT = 200;
+
+/**
+ * The name a creator knows a set's test by. A set generated for one taker from an invitation
+ * template is filed under that template on the dashboard, and is itself named after the uploaded
+ * file, so it takes the template's name. Any other set uses its own name.
+ */
+export async function questionSetTestLabel(questionSetId: string): Promise<string> {
+  const row = await db
+    .select({
+      name: questionSets.name,
+      paperName: questionSets.paperName,
+      templateName: studyTemplates.name,
+      templateApiKeyPayer: studyTemplates.apiKeyPayer,
+      templateMaterialUploader: studyTemplates.materialUploader,
+    })
+    .from(questionSets)
+    .leftJoin(studyTemplates, eq(studyTemplates.id, questionSets.sourceTemplateId))
+    .where(eq(questionSets.id, questionSetId))
+    .get();
+  if (!row) return "";
+  const fromInvitation =
+    row.templateName !== null &&
+    (row.templateApiKeyPayer !== "creator" || row.templateMaterialUploader !== "creator");
+  return fromInvitation && row.templateName?.trim()
+    ? row.templateName.trim()
+    : questionSetLabel(row.name, row.paperName);
+}
 
 /** A set always has something readable to show, even when it was never named. */
 export function questionSetLabel(name: string | null, paperName: string) {
   return name?.trim() || paperName;
 }
 
-export async function listQuestionSets(): Promise<QuestionSetListEntry[]> {
+export async function listQuestionSets(ownerUserId: string): Promise<QuestionSetListEntry[]> {
   const sets = await db
     .select()
     .from(questionSets)
+    .where(eq(questionSets.ownerUserId, ownerUserId))
     .orderBy(desc(questionSets.createdAt))
     .limit(LIST_LIMIT);
 
@@ -35,22 +72,6 @@ export async function listQuestionSets(): Promise<QuestionSetListEntry[]> {
     .groupBy(attempts.questionSetId);
   const countBySet = new Map(attemptCounts.map((row) => [row.questionSetId, row.total]));
 
-  // A set can be either paper of an experiment, so both columns count towards the total.
-  const experimentUses = await db
-    .select({
-      own: experiments.ownQuestionSetId,
-      foreign: experiments.foreignQuestionSetId,
-    })
-    .from(experiments);
-  const experimentsBySet = new Map<string, number>();
-  for (const use of experimentUses) {
-    // Either paper may be unassigned, and an experiment counts once per set it actually uses.
-    const used = new Set([use.own, use.foreign].filter((id): id is string => Boolean(id)));
-    for (const setId of used) {
-      experimentsBySet.set(setId, (experimentsBySet.get(setId) ?? 0) + 1);
-    }
-  }
-
   return sets.map((set) => ({
     id: set.id,
     name: set.name?.trim() ?? "",
@@ -59,7 +80,6 @@ export async function listQuestionSets(): Promise<QuestionSetListEntry[]> {
     modelId: set.modelId,
     questionCount: (JSON.parse(set.questionsJson) as StoredQuestion[]).length,
     attemptCount: countBySet.get(set.id) ?? 0,
-    experimentCount: experimentsBySet.get(set.id) ?? 0,
     createdAt: set.createdAt,
   }));
 }
@@ -71,8 +91,8 @@ export async function listQuestionSets(): Promise<QuestionSetListEntry[]> {
  * cost an attempt. Items come back in generation order — warm-ups only move to the front when an
  * attempt is built, so this is the set as stored rather than as it will be asked.
  */
-export async function getQuestionSetOverview(id: string): Promise<QuestionSetOverview> {
-  const set = await db.select().from(questionSets).where(eq(questionSets.id, id)).get();
+export async function getQuestionSetOverview(id: string, ownerUserId: string): Promise<QuestionSetOverview> {
+  const set = await db.select().from(questionSets).where(and(eq(questionSets.id, id), eq(questionSets.ownerUserId, ownerUserId))).get();
   if (!set) throw new Error("Question set not found.");
 
   const attemptTotal = await db
@@ -80,44 +100,47 @@ export async function getQuestionSetOverview(id: string): Promise<QuestionSetOve
     .from(attempts)
     .where(eq(attempts.questionSetId, id))
     .get();
-  const experimentUses = await db
-    .select({ total: count() })
-    .from(experiments)
-    .where(or(eq(experiments.ownQuestionSetId, id), eq(experiments.foreignQuestionSetId, id)))
-    .get();
-
   const questions = JSON.parse(set.questionsJson) as StoredQuestion[];
+  const cards = rubricCards(set.configJson);
   return {
     id: set.id,
+    questionRevision: set.questionRevision,
     name: set.name?.trim() ?? "",
     label: questionSetLabel(set.name, set.paperName),
     paperName: set.paperName,
     modelId: set.modelId,
     pdfEngine: set.pdfEngine,
+    materialKind: set.materialKind === "code" ? "code" : "pdf",
     overallTimeLimitSeconds: set.overallTimeLimitSeconds,
     attemptCount: attemptTotal?.total ?? 0,
-    experimentCount: experimentUses?.total ?? 0,
     createdAt: set.createdAt,
-    items: questions.map((question, index) => ({
+        takerAllowlist: readStoredAllowlist(set.takerAllowlistJson),
+    apiKeyPayer: set.apiKeyPayer as ApiKeyPayer,
+    materialUploader: set.materialUploader as MaterialUploader, items: questions.map((question, index) => ({
       position: index + 1,
       questionId: question.id,
       type: question.type,
       blockName: questionBlockName(question),
       description: question.description?.trim() ?? "",
-      timeLimitSeconds: questionTimeLimit(question),
       warmup: isWarmup(question),
-      question,
+      question: question.type === "free_response"
+        ? {
+            ...question,
+            rubric: withoutGeneratedFixedRubricAdditions(question.rubric),
+            rubricSettings: questionRubricSettings(question, cards.get(question.blockId)),
+          }
+        : question,
     })),
   };
 }
 
-export async function renameQuestionSet(id: string, name: string) {
+export async function renameQuestionSet(id: string, name: string, ownerUserId: string) {
   const trimmed = name.trim();
   if (trimmed.length > 120) throw new Error("Set names are limited to 120 characters.");
   const result = await db
     .update(questionSets)
     .set({ name: trimmed || null })
-    .where(eq(questionSets.id, id))
+    .where(and(eq(questionSets.id, id), eq(questionSets.ownerUserId, ownerUserId)))
     .run();
   if (result.changes !== 1) throw new Error("Question set not found.");
   return trimmed;
@@ -137,6 +160,7 @@ export async function renameQuestionSet(id: string, name: string) {
 export async function setQuestionSetOverallLimit(
   id: string,
   seconds: number | null,
+  ownerUserId: string,
 ): Promise<{ overallTimeLimitSeconds: number | null; attemptsUpdated: number }> {
   if (seconds !== null && (!Number.isInteger(seconds) || seconds < 30 || seconds > 21_600)) {
     throw new Error("An overall limit must be between 30 seconds and 6 hours.");
@@ -145,7 +169,7 @@ export async function setQuestionSetOverallLimit(
   const updated = await db
     .update(questionSets)
     .set({ overallTimeLimitSeconds: seconds })
-    .where(eq(questionSets.id, id))
+    .where(and(eq(questionSets.id, id), eq(questionSets.ownerUserId, ownerUserId)))
     .run();
   if (updated.changes !== 1) throw new Error("Question set not found.");
 
@@ -174,29 +198,48 @@ export async function setQuestionSetOverallLimit(
   return { overallTimeLimitSeconds: seconds, attemptsUpdated: unstarted.length };
 }
 
+export async function setQuestionSetAllowlist(
+  id: string,
+  ownerUserId: string,
+  allowlist: string[] | null,
+) {
+  const result = await db
+    .update(questionSets)
+    .set({ takerAllowlistJson: serializeAllowlist(allowlist) })
+    .where(and(eq(questionSets.id, id), eq(questionSets.ownerUserId, ownerUserId)))
+    .run();
+  if (result.changes !== 1) throw new Error("Question set not found.");
+  return allowlist;
+}
+
 /**
  * Deletes a set and, by foreign-key cascade, every attempt on it and every answer in those
  * attempts. `foreign_keys = ON` is set when the connection opens, so the cascade chains
  * from question_sets through attempts to attempt_answers.
  *
- * Refused while an experiment depends on the set. Deleting it would otherwise reach through
- * the experiment and take the *other* paper's attempt with it, which is far more destruction
- * than "delete this set" suggests.
  */
-export async function deleteQuestionSet(id: string) {
-  const uses = await db
-    .select({ participantId: experiments.participantId })
-    .from(experiments)
-    .where(or(eq(experiments.ownQuestionSetId, id), eq(experiments.foreignQuestionSetId, id)));
-  if (uses.length > 0) {
-    const named = uses.map((use) => use.participantId).join(", ");
-    const plural = uses.length === 1;
-    throw new Error(
-      `This set is used by ${uses.length} experiment${plural ? "" : "s"} (participant${plural ? "" : "s"} ${named}). Delete ${plural ? "that experiment" : "those experiments"} first.`,
-    );
-  }
-  const result = await db.delete(questionSets).where(eq(questionSets.id, id)).run();
+function removeQuestionSet(id: string, ownerUserId: string) {
+  const owned = db.select({ id: questionSets.id }).from(questionSets)
+    .where(and(eq(questionSets.id, id), eq(questionSets.ownerUserId, ownerUserId))).get();
+  if (!owned) throw new Error("Question set not found.");
+  const children = db.select().from(attempts).where(eq(attempts.questionSetId, id)).all();
+  const childIds = new Set(children.map((attempt) => attempt.id));
+  const submitted = db.select().from(conferenceSubmissions).where(eq(conferenceSubmissions.questionSetId, id)).all();
+  const generationIds = new Set(submitted.map((entry) => entry.generationJobId));
+  const relatedJobs = db.select().from(jobs).all().filter((job) =>
+    childIds.has(job.attemptId ?? "") || generationIds.has(job.id) || JSON.parse(job.payloadJson).questionSetId === id,
+  );
+  queueJobFileDeletions(relatedJobs);
+  if (relatedJobs.length) db.delete(jobs).where(inArray(jobs.id, relatedJobs.map((job) => job.id))).run();
+  db.delete(conferenceSubmissions).where(eq(conferenceSubmissions.questionSetId, id)).run();
+  queueFileDeletions([manuscriptPath(id, "pdf"), manuscriptPath(id, "code")]);
+  const result = db.delete(questionSets).where(and(eq(questionSets.id, id), eq(questionSets.ownerUserId, ownerUserId))).run();
   if (result.changes !== 1) throw new Error("Question set not found.");
+}
+
+export async function deleteQuestionSet(id: string, ownerUserId: string) {
+  db.transaction(() => removeQuestionSet(id, ownerUserId));
+  runFileCleanup();
 }
 
 /**
@@ -205,7 +248,17 @@ export async function deleteQuestionSet(id: string) {
  * Deliberately allowed on an attempt that is already under way: closing one halts it at the
  * next request, which is how a session that has run out of time is stopped.
  */
-export async function setAttemptLinkEnabled(id: string, enabled: boolean) {
+function requireOwnedAttempt(id: string, ownerUserId: string) {
+  const row = db.select({ questionSetId: attempts.questionSetId, materialUploader: questionSets.materialUploader, imported: attempts.imported }).from(attempts)
+    .innerJoin(questionSets, eq(questionSets.id, attempts.questionSetId))
+    .where(and(eq(attempts.id, id), eq(questionSets.ownerUserId, ownerUserId))).get();
+  if (!row) throw new Error("Attempt not found.");
+  return row;
+}
+
+export async function setAttemptLinkEnabled(id: string, enabled: boolean, ownerUserId: string) {
+  const attempt = requireOwnedAttempt(id, ownerUserId);
+  if (attempt.imported) throw new Error("Imported attempts do not have participant links.");
   const result = await db
     .update(attempts)
     .set({ linkEnabled: enabled })
@@ -215,26 +268,27 @@ export async function setAttemptLinkEnabled(id: string, enabled: boolean) {
   return enabled;
 }
 
-/**
- * Deletes one attempt and its answers, leaving the question set intact.
- *
- * Refused for an attempt that belongs to an experiment: half a pair cannot answer the
- * within-person comparison the experiment exists for, so the pair is deleted as a unit.
- */
-export async function deleteAttempt(id: string) {
-  const attempt = await db
-    .select({ experimentId: attempts.experimentId })
-    .from(attempts)
-    .where(eq(attempts.id, id))
-    .get();
-  if (!attempt) throw new Error("Attempt not found.");
-  if (attempt.experimentId) {
-    throw new Error(
-      "This attempt is one block of an experiment. Delete the experiment instead, which removes both blocks.",
-    );
-  }
-  const result = await db.delete(attempts).where(eq(attempts.id, id)).run();
-  if (result.changes !== 1) throw new Error("Attempt not found.");
+export async function deleteAttempt(id: string, ownerUserId: string) {
+  db.transaction(() => {
+    const set = requireOwnedAttempt(id, ownerUserId);
+    if (set.materialUploader === "taker") {
+      const otherAttempt = db.select({ id: attempts.id }).from(attempts)
+        .where(and(eq(attempts.questionSetId, set.questionSetId), ne(attempts.id, id))).get();
+      if (!otherAttempt) {
+        removeQuestionSet(set.questionSetId, ownerUserId);
+        return;
+      }
+    }
+    const submitted = db.select().from(conferenceSubmissions).where(eq(conferenceSubmissions.attemptId, id)).all();
+    const generationIds = new Set(submitted.map((entry) => entry.generationJobId));
+    const relatedJobs = db.select().from(jobs).all().filter((job) => job.attemptId === id || generationIds.has(job.id));
+    queueJobFileDeletions(relatedJobs);
+    if (relatedJobs.length) db.delete(jobs).where(inArray(jobs.id, relatedJobs.map((job) => job.id))).run();
+    db.delete(conferenceSubmissions).where(eq(conferenceSubmissions.attemptId, id)).run();
+    const result = db.delete(attempts).where(eq(attempts.id, id)).run();
+    if (result.changes !== 1) throw new Error("Attempt not found.");
+  }, { behavior: "immediate" });
+  runFileCleanup();
 }
 
 /**
@@ -243,11 +297,9 @@ export async function deleteAttempt(id: string) {
  * Every answer row goes — responses, timings, first-interaction stamps, per-question scores and
  * grader feedback — along with the attempt's own grade. What survives is the attempt's identity:
  * the same ID, so a link already handed out still works, and the same question order, so a reset
- * is a clean re-run of the identical instrument rather than a new draw. That matters most inside
- * an experiment, where the other block has often already run against its own fixed order.
+ * is a clean re-run of the identical instrument rather than a new draw.
  *
- * The link is closed, as it is on a new attempt: a reset means something went wrong, and the
- * participant should not be able to walk back in before the researcher says so.
+ * A taker-assigned response remains available through the reusable set link after reset.
  *
  * The overall budget is re-read from the question set rather than kept, on the same reasoning
  * `createAttempt` uses — the snapshot exists to protect an attempt that is *under way* from an
@@ -257,52 +309,35 @@ export async function deleteAttempt(id: string) {
  * researcher wants to throw away is the main reason this exists. The confirmation lives in the
  * interface, since the loss is not recoverable here.
  */
-export async function resetAttempt(id: string): Promise<{
+export async function resetAttempt(id: string, ownerUserId: string): Promise<{
   answersCleared: number;
   overallTimeLimitSeconds: number | null;
 }> {
-  const attempt = await db
-    .select({ questionSetId: attempts.questionSetId })
-    .from(attempts)
-    .where(eq(attempts.id, id))
-    .get();
-  if (!attempt) throw new Error("Attempt not found.");
-
-  const set = await db
-    .select({ overallTimeLimitSeconds: questionSets.overallTimeLimitSeconds })
-    .from(questionSets)
-    .where(eq(questionSets.id, attempt.questionSetId))
-    .get();
-  if (!set) throw new Error("Question set not found.");
-
-  // Answers first. A half-finished reset then leaves an attempt whose grade still renders from
-  // `grading_json`, rather than an active attempt sitting on a locked answer row it cannot pass.
-  const cleared = await db
-    .delete(attemptAnswers)
-    .where(eq(attemptAnswers.attemptId, id))
-    .run();
-
-  await db
-    .update(attempts)
-    .set({
+  return db.transaction((tx) => {
+    const row = tx.select({ attempt: attempts, set: questionSets }).from(attempts)
+      .innerJoin(questionSets, eq(questionSets.id, attempts.questionSetId))
+      .where(and(eq(attempts.id, id), eq(questionSets.ownerUserId, ownerUserId))).get();
+    if (!row) throw new Error("Attempt not found.");
+    const { attempt, set } = row;
+    if (attempt.imported) throw new Error("An imported attempt cannot be reset.");
+    const cleared = tx.delete(attemptAnswers).where(eq(attemptAnswers.attemptId, id)).run();
+    const hadStarted = cleared.changes > 0 || attempt.activeQuestionStartedAt !== null || attempt.status !== "active";
+    tx.update(attempts).set({
       currentIndex: 0,
+      questionRevision: attempt.questionRevision ?? (hadStarted ? set.questionRevision : null),
+      activeQuestionStartedAt: null,
       status: "active",
       score: null,
       gradingJson: null,
       completedAt: null,
-      linkEnabled: false,
+      linkEnabled: Boolean(attempt.takerUserId),
       overallTimeLimitSeconds: set.overallTimeLimitSeconds,
-    })
-    .where(eq(attempts.id, id))
-    .run();
-
-  return {
-    answersCleared: cleared.changes,
-    overallTimeLimitSeconds: set.overallTimeLimitSeconds,
-  };
+    }).where(eq(attempts.id, id)).run();
+    return { answersCleared: cleared.changes, overallTimeLimitSeconds: set.overallTimeLimitSeconds };
+  }, { behavior: "immediate" });
 }
 
-export async function listAttempts(): Promise<AttemptListEntry[]> {
+export async function listAttempts(ownerUserId: string): Promise<AttemptListEntry[]> {
   const rows = await db
     .select({
       id: attempts.id,
@@ -313,38 +348,230 @@ export async function listAttempts(): Promise<AttemptListEntry[]> {
       linkEnabled: attempts.linkEnabled,
       questionOrderJson: attempts.questionOrderJson,
       createdAt: attempts.createdAt,
+      completedAt: attempts.completedAt,
       setName: questionSets.name,
       paperName: questionSets.paperName,
-      condition: attempts.condition,
-      participantId: experiments.participantId,
+      materialKind: questionSets.materialKind,
+      takerUsername: attempts.takerUsername,
+      imported: attempts.imported,
     })
     .from(attempts)
     .innerJoin(questionSets, eq(questionSets.id, attempts.questionSetId))
-    // Left join: most attempts are standalone and have no experiment.
-    .leftJoin(experiments, eq(experiments.id, attempts.experimentId))
+    .where(eq(questionSets.ownerUserId, ownerUserId))
     .orderBy(desc(attempts.createdAt))
     .limit(LIST_LIMIT);
 
   const answered = await db
-    .select({ attemptId: attemptAnswers.attemptId, total: count() })
+    .select({ attemptId: attemptAnswers.attemptId, total: count(), withAnswer: count(attemptAnswers.answerJson) })
     .from(attemptAnswers)
     .where(isNotNull(attemptAnswers.submittedAt))
     .groupBy(attemptAnswers.attemptId);
-  const answeredByAttempt = new Map(answered.map((row) => [row.attemptId, row.total]));
+  const answeredByAttempt = new Map(answered.map((row) => [row.attemptId, row]));
 
   return rows.map((row) => ({
     id: row.id,
     questionSetId: row.questionSetId,
     setLabel: questionSetLabel(row.setName, row.paperName),
     paperName: row.paperName,
-    participantId: row.participantId ?? null,
-    condition: (row.condition as AttemptCondition | null) ?? null,
+    materialKind: row.materialKind === "code" ? "code" : "pdf",
+    takerUsername: row.takerUsername ?? null,
+    imported: row.imported,
     status: row.status,
+    score: row.score,
+    randomize: row.randomize,
+    linkEnabled: row.linkEnabled,
+    answeredCount: (row.imported ? answeredByAttempt.get(row.id)?.withAnswer : answeredByAttempt.get(row.id)?.total) ?? 0,
+    totalQuestions: (JSON.parse(row.questionOrderJson) as string[]).length,
+    createdAt: row.createdAt,
+    completedAt: row.completedAt,
+  }));
+}
+
+/**
+ * The creator dashboard's real hierarchy.
+ *
+ * Immediately generated tests are question sets. Any workflow that needs a test-taker choice is
+ * an invitation template whose per-taker generated sets are folded into the template.
+ */
+export async function listCreatedTests(ownerUserId: string): Promise<CreatedTestEntry[]> {
+  const [sets, templates, rows, answered] = await Promise.all([
+    db
+      .select()
+      .from(questionSets)
+      .where(eq(questionSets.ownerUserId, ownerUserId))
+      .orderBy(desc(questionSets.createdAt)),
+    db
+      .select()
+      .from(studyTemplates)
+      .where(eq(studyTemplates.ownerUserId, ownerUserId))
+      .orderBy(desc(studyTemplates.createdAt)),
+    db
+      .select({
+        id: attempts.id,
+        questionSetId: attempts.questionSetId,
+        status: attempts.status,
+        score: attempts.score,
+        randomize: attempts.randomize,
+        linkEnabled: attempts.linkEnabled,
+        questionOrderJson: attempts.questionOrderJson,
+        createdAt: attempts.createdAt,
+        completedAt: attempts.completedAt,
+        setName: questionSets.name,
+        paperName: questionSets.paperName,
+        materialKind: questionSets.materialKind,
+        takerUsername: attempts.takerUsername,
+        imported: attempts.imported,
+        sourceTemplateId: questionSets.sourceTemplateId,
+        deletesSet: sql<number>`(${questionSets.materialUploader} = 'taker' AND count(*) OVER (PARTITION BY ${attempts.questionSetId}) = 1)`,
+        disqualification: conferenceSubmissions.disqualification,
+      })
+      .from(attempts)
+      .innerJoin(questionSets, eq(questionSets.id, attempts.questionSetId))
+      .leftJoin(conferenceSubmissions, eq(conferenceSubmissions.attemptId, attempts.id))
+      .where(eq(questionSets.ownerUserId, ownerUserId))
+      .orderBy(desc(attempts.createdAt)),
+    db
+      .select({ attemptId: attemptAnswers.attemptId, total: count(), withAnswer: count(attemptAnswers.answerJson) })
+      .from(attemptAnswers)
+      .where(isNotNull(attemptAnswers.submittedAt))
+      .groupBy(attemptAnswers.attemptId),
+  ]);
+  const answeredByAttempt = new Map(answered.map((row) => [row.attemptId, row]));
+  const attemptsBySet = new Map<string, CreatedTestEntry["attempts"]>();
+  const attemptsByTemplate = new Map<string, CreatedTestEntry["attempts"]>();
+
+  for (const row of rows) {
+    const entry = {
+      deletesSet: Boolean(row.deletesSet),
+      id: row.id,
+      questionSetId: row.questionSetId,
+      setLabel: questionSetLabel(row.setName, row.paperName),
+      paperName: row.paperName,
+      materialKind: row.materialKind === "code" ? "code" : "pdf",
+      takerUsername: row.takerUsername ?? null,
+      imported: row.imported,
+      status: row.status,
+      score: row.score,
+      randomize: row.randomize,
+      linkEnabled: row.linkEnabled,
+      answeredCount: (row.imported ? answeredByAttempt.get(row.id)?.withAnswer : answeredByAttempt.get(row.id)?.total) ?? 0,
+      totalQuestions: (JSON.parse(row.questionOrderJson) as string[]).length,
+      createdAt: row.createdAt,
+      completedAt: row.completedAt,
+      ...(row.disqualification ? { disqualification: row.disqualification } : {}),
+    } satisfies CreatedTestEntry["attempts"][number];
+    const bySet = attemptsBySet.get(row.questionSetId) ?? [];
+    bySet.push(entry);
+    attemptsBySet.set(row.questionSetId, bySet);
+    if (row.sourceTemplateId) {
+      const byTemplate = attemptsByTemplate.get(row.sourceTemplateId) ?? [];
+      byTemplate.push(entry);
+      attemptsByTemplate.set(row.sourceTemplateId, byTemplate);
+    }
+  }
+
+  const invitationTemplates = templates.filter(
+    (template) =>
+      isInvitationTemplate({ ...template, config: JSON.parse(template.configJson) }),
+  );
+  const invitationTemplateIds = new Set(invitationTemplates.map((template) => template.id));
+  const generatedTests: CreatedTestEntry[] = sets
+    .filter(
+      (set) => !set.sourceTemplateId || !invitationTemplateIds.has(set.sourceTemplateId),
+    )
+    .map((set) => ({
+      id: set.id,
+      apiKeyPayer: set.apiKeyPayer === "taker" ? "taker" : "creator",
+      materialUploader: set.materialUploader === "taker" ? "taker" : "creator",
+      materialKind: set.materialKind === "code" ? "code" : "pdf",
+      name: questionSetLabel(set.name, set.paperName),
+      modelId: set.modelId,
+      questionCount: (JSON.parse(set.questionsJson) as StoredQuestion[]).length,
+      invitationEnabled: Boolean(set.shareToken),
+      invitationPath: set.shareToken ? `/take/${set.shareToken}` : null,
+      createdAt: set.createdAt,
+      takerAllowlist: readStoredAllowlist(set.takerAllowlistJson),
+      attempts: attemptsBySet.get(set.id) ?? [],
+    }));
+  const invitationTests: CreatedTestEntry[] = invitationTemplates.map((template) => {
+    const config = JSON.parse(template.configJson) as StudyTemplateConfig;
+    return {
+      id: template.id,
+      apiKeyPayer: template.apiKeyPayer === "taker" ? "taker" : "creator",
+      materialUploader: template.materialUploader === "taker" ? "taker" : "creator",
+      materialKind: materialKindOf(config),
+      name: template.name,
+      modelId: config.modelId,
+      questionCount: config.blocks.reduce((total, block) => total + block.count, 0),
+      invitationEnabled: Boolean(template.invitationShareToken),
+      invitationPath: template.invitationShareToken
+        ? `/invite/${template.invitationShareToken}`
+        : null,
+      createdAt: template.createdAt,
+      takerAllowlist: readStoredAllowlist(template.takerAllowlistJson),
+      attempts: attemptsByTemplate.get(template.id) ?? [],
+    };
+  });
+
+  return [...generatedTests, ...invitationTests].sort((left, right) =>
+    right.createdAt.localeCompare(left.createdAt),
+  );
+}
+
+export async function listTakerAttempts(takerUserId: string): Promise<AttemptListEntry[]> {
+  const rows = await db
+    .select({
+      id: attempts.id,
+      questionSetId: attempts.questionSetId,
+      status: attempts.status,
+      score: attempts.score,
+      randomize: attempts.randomize,
+      linkEnabled: attempts.linkEnabled,
+      questionOrderJson: attempts.questionOrderJson,
+      createdAt: attempts.createdAt,
+      completedAt: attempts.completedAt,
+      setName: questionSets.name,
+      paperName: questionSets.paperName,
+      materialKind: questionSets.materialKind,
+      takerUsername: attempts.takerUsername,
+    })
+    .from(attempts)
+    .innerJoin(questionSets, eq(questionSets.id, attempts.questionSetId))
+    .where(eq(attempts.takerUserId, takerUserId))
+    .orderBy(desc(attempts.createdAt))
+    .limit(LIST_LIMIT);
+  const answered = await db
+    .select({ attemptId: attemptAnswers.attemptId, total: count() })
+    .from(attemptAnswers)
+    .where(isNotNull(attemptAnswers.submittedAt))
+    .groupBy(attemptAnswers.attemptId);
+  const answeredByAttempt = new Map(answered.map((row) => [row.attemptId, row.total]));
+  const evaluating = rows.length
+    ? await db
+        .select({ attemptId: jobs.attemptId })
+        .from(jobs)
+        .where(
+          and(
+            inArray(jobs.attemptId, rows.map((row) => row.id)),
+            inArray(jobs.status, ["queued", "running"]),
+          ),
+        )
+    : [];
+  const evaluatingIds = new Set(evaluating.map((row) => row.attemptId));
+  return rows.map((row) => ({
+    id: row.id,
+    questionSetId: row.questionSetId,
+    setLabel: questionSetLabel(row.setName, row.paperName),
+    paperName: row.paperName,
+    materialKind: row.materialKind === "code" ? "code" : "pdf",
+    takerUsername: row.takerUsername ?? null,
+    status: evaluatingIds.has(row.id) ? "evaluating" : row.status,
     score: row.score,
     randomize: row.randomize,
     linkEnabled: row.linkEnabled,
     answeredCount: answeredByAttempt.get(row.id) ?? 0,
     totalQuestions: (JSON.parse(row.questionOrderJson) as string[]).length,
     createdAt: row.createdAt,
+    completedAt: row.completedAt,
   }));
 }

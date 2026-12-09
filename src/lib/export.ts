@@ -1,9 +1,18 @@
 import "server-only";
 
-import { asc, eq } from "drizzle-orm";
+import { and, asc, eq, inArray } from "drizzle-orm";
 
 import { db } from "@/db";
-import { attemptAnswers, attempts, experiments, questionSets } from "@/db/schema";
+import {
+  attemptAnswers,
+  attemptFeedback,
+  attemptQuestionFeedback,
+  attempts,
+  conferenceSubmissions,
+  questionSetRevisions,
+  questionSets,
+  users,
+} from "@/db/schema";
 import { questionSetLabel } from "@/lib/catalog";
 import { isWarmup, type StoredQuestion } from "@/lib/quiz";
 
@@ -20,22 +29,18 @@ import { isWarmup, type StoredQuestion } from "@/lib/quiz";
  */
 const COLUMNS = [
   "attempt_id",
-  // Experiment fields, empty for a standalone attempt. `condition` and `block_position` are
-  // what make the §10 within-person analysis possible: Δ = score(own) − score(foreign) needs
-  // to know which attempt is which, and order effects need the block each one ran in.
-  "participant_id",
-  "experiment_id",
-  "condition",
-  "block_position",
-  "foreign_stratum",
+  "creator_username",
+  "taker_username",
   "question_set_id",
   "set_name",
   "paper_name",
+  "contributions",
   "model_id",
+  "api_key_payer",
+  "material_uploader",
   "attempt_status",
   "attempt_score",
   "randomize",
-  "countdown_hidden",
   "attempt_created_at",
   "attempt_completed_at",
   "position",
@@ -43,13 +48,11 @@ const COLUMNS = [
   "block_name",
   "question_type",
   "warmup",
-  "time_limit_seconds",
   "started_at",
   "first_interaction_at",
   "first_interaction_ms",
   "submitted_at",
   "duration_ms",
-  "overrun_ms",
   "score",
   // A skip scores 0 like a wrong answer, so without this column the two are indistinguishable
   // in the data — and declining a question is a different behaviour from getting it wrong.
@@ -60,7 +63,24 @@ const COLUMNS = [
   "correct_answer",
   "correct",
   "grader_feedback",
+  "examinee_feedback",
+  "examinee_feedback_submitted_at",
+  "proctoring_disqualification",
+  "examinee_general_feedback",
+  // Appended rather than placed by `paper_name`, so analyses that read columns by position keep
+  // working on exports made before codebases were supported.
+  "material_kind",
+  "source_location",
 ] as const;
+
+/** Where a question draws on: its PDF page, or its file and lines in a codebase. */
+function sourceLocationLabel(question: StoredQuestion | undefined): string {
+  if (question?.sourceLocation) {
+    const { path, startLine, endLine } = question.sourceLocation;
+    return startLine === endLine ? `${path}:${startLine}` : `${path}:${startLine}-${endLine}`;
+  }
+  return question?.sourcePage ? `page ${question.sourcePage}` : "";
+}
 
 /** RFC 4180 quoting: a field is quoted when it holds a quote, comma, or newline. */
 function csvField(value: unknown): string {
@@ -117,19 +137,50 @@ function describeAnswer(question: StoredQuestion | undefined, answerJson: string
   return { response: chosen, correctAnswer: key, correct: "" };
 }
 
-export async function buildAnswerCsv(): Promise<string> {
+/**
+ * `questionSetIds`, when given, limits the export to those sets (still only the owner's own);
+ * leave it out to export every attempt.
+ */
+export async function buildAnswerCsv(
+  ownerUserId: string,
+  questionSetIds?: string[],
+): Promise<string> {
   const rows = await db
     .select({
       answer: attemptAnswers,
       attempt: attempts,
       set: questionSets,
-      experiment: experiments,
+      archivedQuestions: questionSetRevisions.questionsJson,
+      creatorUsername: users.username,
+      examineeFeedbackSubmission: attemptFeedback,
+      examineeQuestionFeedback: attemptQuestionFeedback,
+      disqualification: conferenceSubmissions.disqualification,
     })
     .from(attemptAnswers)
     .innerJoin(attempts, eq(attempts.id, attemptAnswers.attemptId))
     .innerJoin(questionSets, eq(questionSets.id, attempts.questionSetId))
-    // Left join: standalone attempts have no experiment and still belong in the export.
-    .leftJoin(experiments, eq(experiments.id, attempts.experimentId))
+    .leftJoin(questionSetRevisions, and(
+      eq(questionSetRevisions.questionSetId, attempts.questionSetId),
+      eq(questionSetRevisions.revision, attempts.questionRevision),
+    ))
+    .innerJoin(users, eq(users.id, questionSets.ownerUserId))
+    .leftJoin(attemptFeedback, eq(attemptFeedback.attemptId, attempts.id))
+    .leftJoin(conferenceSubmissions, eq(conferenceSubmissions.attemptId, attempts.id))
+    .leftJoin(
+      attemptQuestionFeedback,
+      and(
+        eq(attemptQuestionFeedback.attemptId, attempts.id),
+        eq(attemptQuestionFeedback.questionId, attemptAnswers.questionId),
+      ),
+    )
+    .where(
+      questionSetIds
+        ? and(
+            eq(questionSets.ownerUserId, ownerUserId),
+            inArray(questionSets.id, questionSetIds.length ? questionSetIds : [""]),
+          )
+        : eq(questionSets.ownerUserId, ownerUserId),
+    )
     .orderBy(asc(attempts.createdAt), asc(attemptAnswers.startedAt));
 
   // Question sets are parsed once each; a set with 50 questions is shared by every attempt.
@@ -138,43 +189,44 @@ export async function buildAnswerCsv(): Promise<string> {
 
   const lines: string[] = [COLUMNS.join(",")];
 
-  for (const { answer, attempt, set, experiment } of rows) {
-    if (!questionCache.has(set.id)) {
-      const parsed = parseJson<StoredQuestion[]>(set.questionsJson, []);
-      questionCache.set(set.id, new Map(parsed.map((q) => [q.id, q])));
+  for (const {
+    answer,
+    attempt,
+    set,
+    archivedQuestions,
+    creatorUsername,
+    examineeFeedbackSubmission,
+    examineeQuestionFeedback,
+    disqualification,
+  } of rows) {
+    const questionCacheKey = `${set.id}:${attempt.questionRevision ?? set.questionRevision}`;
+    if (!questionCache.has(questionCacheKey)) {
+      const parsed = parseJson<StoredQuestion[]>(archivedQuestions ?? set.questionsJson, []);
+      questionCache.set(questionCacheKey, new Map(parsed.map((q) => [q.id, q])));
     }
     if (!orderCache.has(attempt.id)) {
       orderCache.set(attempt.id, parseJson<string[]>(attempt.questionOrderJson, []));
     }
-    const question = questionCache.get(set.id)?.get(answer.questionId);
+    const question = questionCache.get(questionCacheKey)?.get(answer.questionId);
     const position = (orderCache.get(attempt.id) ?? []).indexOf(answer.questionId) + 1;
     const described = describeAnswer(question, answer.answerJson);
     const feedback = parseJson<{ feedback?: string }>(answer.feedbackJson, {}).feedback ?? "";
 
-    // Which block this attempt ran as, derived from the condition and the counterbalanced
-    // order rather than stored twice.
-    const blockPosition = experiment
-      ? (attempt.condition === "foreign") === experiment.foreignFirst
-        ? 1
-        : 2
-      : "";
-
     lines.push(
       [
         attempt.id,
-        experiment?.participantId ?? "",
-        experiment?.id ?? "",
-        attempt.condition ?? "",
-        blockPosition,
-        experiment?.foreignStratum ?? "",
+        creatorUsername,
+        attempt.takerUsername ?? "",
         set.id,
         questionSetLabel(set.name, set.paperName),
         set.paperName,
+        set.contributions,
         set.modelId,
+        set.apiKeyPayer,
+        set.materialUploader,
         attempt.status,
         attempt.score,
         attempt.randomize,
-        attempt.countdownHidden,
         attempt.createdAt,
         attempt.completedAt,
         position || "",
@@ -182,13 +234,11 @@ export async function buildAnswerCsv(): Promise<string> {
         answer.blockName,
         answer.questionType,
         question ? isWarmup(question) : "",
-        answer.timeLimitSeconds,
-        answer.startedAt,
+        attempt.imported ? null : answer.startedAt,
         answer.firstInteractionAt,
         answer.firstInteractionMs,
-        answer.submittedAt,
+        attempt.imported ? null : answer.submittedAt,
         answer.durationMs,
-        answer.overrunMs,
         answer.score,
         answer.skipped,
         answer.timedOut,
@@ -196,6 +246,12 @@ export async function buildAnswerCsv(): Promise<string> {
         described.correctAnswer,
         described.correct,
         feedback,
+        examineeQuestionFeedback?.comment ?? "",
+        examineeFeedbackSubmission?.submittedAt ?? "",
+        disqualification,
+        examineeFeedbackSubmission?.generalComment,
+        set.materialKind,
+        sourceLocationLabel(question),
       ]
         .map(csvField)
         .join(","),

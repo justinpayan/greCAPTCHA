@@ -1,11 +1,48 @@
 "use client";
 
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 
-import { MAX_PDF_BYTES, MAX_PDF_LABEL, pdfTooLargeMessage } from "@/lib/uploads";
+import {
+  createDefaultStudyBlocks,
+  createDefaultStudyTemplate,
+  DEFAULT_GRADING_INSTRUCTIONS,
+  isLegacyStarterTemplate,
+} from "@/lib/default-study-template";
+import {
+  batchTestNames,
+  readBatchManuscripts,
+  type BatchManuscript,
+} from "@/lib/batch-manuscripts";
+import { errorFromPayload, isOpenRouterError } from "@/lib/openrouter-errors";
+import { downloadQuestionPdfs } from "@/lib/download-question-pdfs";
+import { MAX_PDF_BYTES, MAX_ZIP_BYTES, pdfTooLargeMessage, zipTooLargeMessage } from "@/lib/uploads";
+import {
+  completeOpenRouterOAuth,
+  readBrowserOpenRouterKey,
+  validateBrowserOpenRouterKey,
+  type KeySource,
+} from "@/lib/openrouter-browser-key";
 
-import { ParticipantId } from "@/components/participant-id";
+import { FixedRubricEditor, starterFixedRubric } from "@/components/fixed-rubric-editor";
+import { AttemptJsonExport, AttemptPdfExport } from "@/components/attempt-transfer";
+import { CodebaseField } from "@/components/codebase-field";
+import {
+  createDefaultCodeBlocks,
+  DEFAULT_CODE_GRADING_INSTRUCTIONS,
+} from "@/lib/default-code-template";
+import { FieldHint } from "@/components/field-hint";
+import { ManuscriptField } from "@/components/manuscript-field";
+import { ProfessorOpenRouterPanel } from "@/components/professor-openrouter-panel";
+import { ToastStack, type ToastItem } from "@/components/toast-stack";
 import { SetOverview } from "@/components/set-overview";
+import { TemplateTransfer } from "@/components/template-transfer";
+import { MaterialTag } from "@/components/material-tag";
+import { WorkflowTag } from "@/components/workflow-tag";
+import {
+  CreatedTestAllowlistEditor,
+  TakerAllowlistField,
+} from "@/components/taker-allowlist-field";
 import {
   loadAttemptEntry,
   serveAttempt,
@@ -14,27 +51,36 @@ import {
 import { AttemptIntroPage } from "@/components/quiz/attempt-intro";
 import { AttemptSummary } from "@/components/quiz/attempt-summary";
 import { QuizWorkspace, ResultView } from "@/components/quiz/quiz-workspace";
-import { SessionResults, type SessionBlock } from "@/components/quiz/session-results";
 import {
-  CONDITION_LABELS,
   DEFAULT_FILL_PROMPT,
   DEFAULT_FREE_RESPONSE_PROMPT,
+  DEFAULT_FREE_RESPONSE_RUBRIC_PROMPT,
   DEFAULT_MULTIPLE_CHOICE_PROMPT,
-  FOREIGN_STRATUM_LABELS,
+  activeFixedRubric,
+  fixedRubricProblems,
+  isFreeResponseBlock,
+  isInvitationTemplate,
+  endpointOf,
+  materialKindOf,
+  questionBlockSchema,
   type AssessmentResult,
   type AttemptIntro,
   type AttemptListEntry,
   type AttemptOutline,
   type AttemptView,
-  type ExperimentAllocation,
-  type ExperimentListEntry,
-  type QuestionSetListEntry,
+  type ApiKeyPayer,
+  type CreatedTestEntry,
+  type MaterialKind,
+  type MaterialUploader,
   type QuestionSetOverview,
   type PdfEngine,
   type QuestionBlockConfig,
   type StudyTemplateConfig,
   type StudyTemplateSummary,
 } from "@/lib/quiz";
+import { useModelEndpoints } from "@/lib/use-model-endpoints";
+import { userFacingMessage } from "@/lib/user-facing-error";
+import { workflowFor } from "@/lib/workflows";
 
 type CatalogModel = {
   id: string;
@@ -44,35 +90,336 @@ type CatalogModel = {
   recommended: boolean;
 };
 
+const DEFAULT_MODEL_ID = "openai/gpt-6-sol";
+/**
+ * Copies text to the clipboard, reporting rather than throwing when the browser refuses.
+ *
+ * Browsers allow clipboard writes only shortly after a click or key press. A link that becomes
+ * available once a long generation job finishes arrives well after that, so the write is refused
+ * ("Clipboard write was blocked due to lack of user activation") even though nothing went wrong;
+ * the caller then offers a Copy button, whose own click permits the write.
+ */
+async function tryCopyToClipboard(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The "Assessment created" notice: the new test's link, and whether it reached the clipboard. */
+type CreatedNotice = { link: string; copied: boolean; copyBlocked?: boolean };
+/** The outcome of a batch: one entry per manuscript, created or not. */
+type BatchNotice = {
+  created: { name: string; link: string }[];
+  failed: { name: string; message: string }[];
+  copied?: boolean;
+};
+
+const MANUSCRIPT_FIELDS = new Set(["paper", "paperUrl", "paperUrls", "codebase", "repoUrl", "repoToken"]);
+
+/** JSON with object keys sorted, so two equal values serialize the same whatever their key order. */
+function canonicalJson(value: unknown): string {
+  return JSON.stringify(value, (_key, inner: unknown) =>
+    inner && typeof inner === "object" && !Array.isArray(inner)
+      ? Object.fromEntries(Object.entries(inner).sort(([a], [b]) => a.localeCompare(b)))
+      : inner,
+  );
+}
+
+/**
+ * Whether two card lists are the same configuration. Both are normalized first: a draft restored
+ * from the server has been through the schema, which fills in defaults and reorders keys.
+ */
+function sameBlocks(a: QuestionBlockConfig[], b: QuestionBlockConfig[]): boolean {
+  const normalize = (blocks: QuestionBlockConfig[]) =>
+    canonicalJson(blocks.map((block) => questionBlockSchema.parse(block)));
+  try {
+    return normalize(a) === normalize(b);
+  } catch {
+    return false;
+  }
+}
+
+/** The standard question families and grading instructions for each kind of source material. */
+function standardDefaults(kind: MaterialKind) {
+  return kind === "code"
+    ? { blocks: createDefaultCodeBlocks(), gradingInstructions: DEFAULT_CODE_GRADING_INSTRUCTIONS }
+    : { blocks: createDefaultStudyBlocks(), gradingInstructions: DEFAULT_GRADING_INSTRUCTIONS };
+}
+
+/**
+ * Why the form's uploaded material is too big to send, or "" when it fits. Checked before the
+ * upload starts: the server can only refuse an oversized file once it has arrived, and over a
+ * tunnel that is minutes of waiting for a no.
+ */
+function oversizedMaterial(form: FormData): string {
+  const paper = form.get("paper");
+  if (paper instanceof File && paper.size > MAX_PDF_BYTES) return pdfTooLargeMessage(paper.size);
+  const codebase = form.get("codebase");
+  if (codebase instanceof File && codebase.size > MAX_ZIP_BYTES) {
+    return zipTooLargeMessage(codebase.size);
+  }
+  return "";
+}
+
+/** A copy of the form carrying one batch manuscript in place of the whole batch. */
+type CatalogSort = "newest" | "oldest" | "name-asc" | "name-desc" | "attempts" | "score";
+
+/** The sort choices each list offers; the first is its default. */
+const CATALOG_SORTS: Record<"resume" | "mine", Array<{ value: CatalogSort; label: string }>> = {
+  resume: [
+    { value: "newest", label: "Newest first" },
+    { value: "oldest", label: "Oldest first" },
+    { value: "name-asc", label: "Name, A–Z" },
+    { value: "name-desc", label: "Name, Z–A" },
+    { value: "attempts", label: "Most attempts" },
+  ],
+  mine: [
+    { value: "newest", label: "Newest first" },
+    { value: "oldest", label: "Oldest first" },
+    { value: "name-asc", label: "Name, A–Z" },
+    { value: "name-desc", label: "Name, Z–A" },
+    { value: "score", label: "Highest score" },
+  ],
+};
+
+const compareNames = (a: string, b: string) =>
+  a.localeCompare(b, undefined, { sensitivity: "base", numeric: true });
+
+/**
+ * A copy of the list in the chosen order. Ties, and choices that do not apply to the list, fall
+ * back to newest first, so the order never depends on how the server happened to return rows.
+ */
+function sortCatalog<T>(
+  rows: T[],
+  sort: CatalogSort,
+  fields: { name: (row: T) => string; date: (row: T) => string; attempts?: (row: T) => number; score?: (row: T) => number | null },
+): T[] {
+  const newest = (a: T, b: T) => fields.date(b).localeCompare(fields.date(a));
+  const order: Record<CatalogSort, (a: T, b: T) => number> = {
+    newest,
+    oldest: (a, b) => -newest(a, b),
+    "name-asc": (a, b) => compareNames(fields.name(a), fields.name(b)) || newest(a, b),
+    "name-desc": (a, b) => compareNames(fields.name(b), fields.name(a)) || newest(a, b),
+    attempts: (a, b) => (fields.attempts ? fields.attempts(b) - fields.attempts(a) : 0) || newest(a, b),
+    // Ungraded rows have no score and go last.
+    score: (a, b) =>
+      (fields.score ? (fields.score(b) ?? -1) - (fields.score(a) ?? -1) : 0) || newest(a, b),
+  };
+  return [...rows].sort(order[sort]);
+}
+
+/** The words a search for a test's source material matches. */
+function materialKindLabel(kind: MaterialKind): string {
+  return kind === "code" ? "codebase code" : "manuscript pdf paper";
+}
+
+function formForManuscript(form: FormData, item: BatchManuscript): FormData {
+  const copy = new FormData();
+  for (const [key, value] of form.entries()) {
+    if (!MANUSCRIPT_FIELDS.has(key)) copy.append(key, value);
+  }
+  if (item.kind === "file") copy.set("paper", item.file, item.file.name);
+  else if (item.kind === "link") copy.set("paperUrl", item.url);
+  else if (item.kind === "zip") copy.set("codebase", item.file, item.file.name);
+  else {
+    copy.set("repoUrl", item.url);
+    // One token for the whole batch, e.g. a course organisation's, sent with every repository.
+    const token = form.get("repoToken");
+    if (typeof token === "string" && token.trim()) copy.set("repoToken", token);
+  }
+  return copy;
+}
+const FEATURED_MODEL_IDS = [
+  "anthropic/claude-opus-5.5",
+  DEFAULT_MODEL_ID,
+  "openai/gpt-6-luna",
+] as const;
+const FEATURED_MODELS: CatalogModel[] = [
+  {
+    id: "anthropic/claude-opus-5.5",
+    name: "Claude Opus 5.5",
+    inputModalities: ["text", "file"],
+    recommended: true,
+  },
+  {
+    id: DEFAULT_MODEL_ID,
+    name: "GPT-6 Sol",
+    inputModalities: ["text", "file"],
+    recommended: true,
+  },
+  {
+    id: "openai/gpt-6-luna",
+    name: "GPT-6 Luna",
+    inputModalities: ["text", "file"],
+    recommended: true,
+  },
+];
+
+function withFeaturedModels(catalog: CatalogModel[]) {
+  const featuredIds = new Set(FEATURED_MODELS.map((model) => model.id));
+  return [...FEATURED_MODELS, ...catalog.filter((model) => !featuredIds.has(model.id))];
+}
+
+function preferredModel(catalog: CatalogModel[]) {
+  return (
+    catalog.find((model) => model.id === DEFAULT_MODEL_ID) ??
+    catalog.find((model) => /anthropic\/claude.*sonnet/i.test(model.id)) ??
+    catalog.find((model) => model.recommended) ??
+    catalog[0] ??
+    null
+  );
+}
+
+/**
+ * The model list for an endpoint, before any key is pasted. OpenRouter's is public and gets the
+ * featured models in front; an institution's is read with the creator's stored key for it and
+ * holds only the gateway's own names, so nothing is added to it.
+ */
+async function fetchCatalog(endpoint: string): Promise<CatalogModel[]> {
+  const openRouter = endpoint === "openrouter";
+  try {
+    const response = await fetch(`/api/openrouter/models?endpoint=${encodeURIComponent(endpoint)}`, {
+      cache: "no-store",
+    });
+    const payload = (await response.json()) as { models?: CatalogModel[]; error?: string };
+    if (!response.ok) throw new Error(payload.error ?? "Unable to load models.");
+    return openRouter ? withFeaturedModels(payload.models ?? []) : (payload.models ?? []);
+  } catch {
+    return openRouter ? FEATURED_MODELS : [];
+  }
+}
+
+function ModelPicker({
+  models,
+  selected,
+  search,
+  open,
+  loading,
+  onSearchChange,
+  onOpenChange,
+  onSelect,
+  providerName,
+}: {
+  models: CatalogModel[];
+  selected: CatalogModel | null;
+  search: string;
+  open: boolean;
+  loading: boolean;
+  /** Whose catalog this is, for the labels: "OpenRouter" or the institution's name. */
+  providerName: string;
+  onSearchChange: (value: string) => void;
+  onOpenChange: (open: boolean) => void;
+  onSelect: (model: CatalogModel) => void;
+}) {
+  const [showAll, setShowAll] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const query = search === selected?.name ? "" : search.trim().toLowerCase();
+  const featured = FEATURED_MODEL_IDS.flatMap((id) => {
+    const model = models.find((candidate) => candidate.id === id);
+    return model ? [model] : [];
+  });
+  // An institution's gateway names its models itself, so none of the featured ones may be there;
+  // then the whole list is the starting view.
+  const visibleModels = query
+    ? models.filter(
+        (model) =>
+          model.name.toLowerCase().includes(query) ||
+          model.id.toLowerCase().includes(query),
+      )
+    : showAll || featured.length === 0
+      ? models
+      : featured;
+
+  return (
+    <div className="model-picker">
+      <input
+        ref={inputRef}
+        className="search-control model-search-control"
+        aria-label={`Search ${providerName} models`}
+        value={search}
+        onChange={(event) => {
+          onSearchChange(event.target.value);
+          onOpenChange(true);
+        }}
+        onFocus={() => onOpenChange(true)}
+        onBlur={() => window.setTimeout(() => onOpenChange(false), 150)}
+        placeholder={loading ? "Loading models..." : "Search or choose a model"}
+        disabled={loading}
+      />
+      <button
+        className="model-search-button"
+        type="button"
+        aria-label={`Clear selection and search all ${providerName} models`}
+        title="Search all models"
+        disabled={loading}
+        onMouseDown={(event) => event.preventDefault()}
+        onClick={() => {
+          onSearchChange("");
+          setShowAll(true);
+          onOpenChange(true);
+          inputRef.current?.focus();
+        }}
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="11" cy="11" r="6.5" />
+          <path d="m16 16 4 4" />
+        </svg>
+      </button>
+      {open && !loading && (
+        <ul className="model-results">
+          {visibleModels.map((model) => (
+            <li key={model.id}>
+              <button
+                className="model-option"
+                type="button"
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => {
+                  onSelect(model);
+                  onOpenChange(false);
+                }}
+              >
+                <strong>
+                  {model.name}{" "}
+                  {model.recommended && <span className="pill">Recommended</span>}
+                </strong>
+                <span>{model.id}</span>
+              </button>
+            </li>
+          ))}
+          {visibleModels.length === 0 && (
+            <li className="model-results-empty">
+              {query
+                ? "No models match that search."
+                : `No ${providerName} models yet. Save your ${providerName} API key under API Access.`}
+            </li>
+          )}
+          {!query && !showAll && models.length > visibleModels.length && (
+            <li className="model-results-more">
+              <button
+                type="button"
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => setShowAll(true)}
+              >
+                See more
+                <span>Browse the entire {providerName} catalog</span>
+              </button>
+            </li>
+          )}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 const BLOCK_LABELS: Record<QuestionBlockConfig["type"], string> = {
   fill_blank: "Fill in the blank",
   multiple_choice: "Multiple choice",
   free_response: "Free response",
+  fixed_free_response: "Fixed free-response",
 };
-
-/**
- * Whether an experiment can be handed out as one chained link. Both blocks must be open: the
- * link walks straight from the first into the second, so a disabled second block would strand
- * the participant mid-session.
- */
-/**
- * Both blocks of an experiment in the order they will be asked, whether or not their paper has been
- * assigned yet. An unassigned block still has a position, because the order is allocated at
- * creation — which is what lets the card say which stratum of paper to go and find.
- */
-function experimentBlocks(entry: ExperimentListEntry) {
-  return (["own", "foreign"] as const)
-    .map((condition) => ({
-      condition,
-      position: (condition === "foreign") === entry.foreignFirst ? 1 : 2,
-      row: entry.attempts.find((attempt) => attempt.condition === condition),
-    }))
-    .sort((a, b) => a.position - b.position);
-}
-
-function bothLinksEnabled(entry: ExperimentListEntry) {
-  return entry.attempts.length === 2 && entry.attempts.every((row) => row.linkEnabled);
-}
 
 function newBlock(type: QuestionBlockConfig["type"]): QuestionBlockConfig {
   const id = crypto.randomUUID();
@@ -82,8 +429,8 @@ function newBlock(type: QuestionBlockConfig["type"]): QuestionBlockConfig {
       type,
       name: "",
       count: 5,
+      candidatePoolSize: 15,
       distractorsPerBlank: 3,
-      timeLimitSeconds: null,
       warmup: false,
       prompt: DEFAULT_FILL_PROMPT,
     };
@@ -94,10 +441,22 @@ function newBlock(type: QuestionBlockConfig["type"]): QuestionBlockConfig {
       type,
       name: "",
       count: 5,
+      candidatePoolSize: 15,
       optionsPerQuestion: 4,
-      timeLimitSeconds: null,
       warmup: false,
       prompt: DEFAULT_MULTIPLE_CHOICE_PROMPT,
+    };
+  }
+  if (type === "fixed_free_response") {
+    return {
+      id,
+      type,
+      name: "",
+      count: 1,
+      candidatePoolSize: 1,
+      warmup: false,
+      prompt: "",
+      rubricPrompt: DEFAULT_FREE_RESPONSE_RUBRIC_PROMPT,
     };
   }
   return {
@@ -105,99 +464,137 @@ function newBlock(type: QuestionBlockConfig["type"]): QuestionBlockConfig {
     type,
     name: "",
     count: 2,
-    timeLimitSeconds: null,
+    candidatePoolSize: 6,
     warmup: false,
     prompt: DEFAULT_FREE_RESPONSE_PROMPT,
+    rubricPrompt: DEFAULT_FREE_RESPONSE_RUBRIC_PROMPT,
   };
 }
 
-/**
- * Helper text for a field that shares a grid row with another field. Rendered as a bubble
- * anchored to the label so it takes no vertical space and cannot misalign its neighbour.
- */
-function FieldHint({ text }: { text: string }) {
-  return (
-    <span className="field-hint" tabIndex={0}>
-      <span className="field-hint-mark" aria-hidden="true">
-        ?
-      </span>
-      <span className="field-hint-bubble" role="tooltip">
-        {text}
-      </span>
-    </span>
-  );
-}
-
-/**
- * Suppresses the **per-question** timer in the test-taking interface. Soft limits still apply to
- * the attempt and every duration is still recorded server-side; only the display changes. Fixed
- * for the whole attempt so all of its questions are answered under one condition.
- *
- * A set's overall limit keeps its clock either way. That limit is enforced — it ends the assessment
- * — so hiding it would mean cutting a participant off with nothing on screen to warn them.
- */
-function CountdownToggle({
-  className,
-  hidden,
-  onChange,
+export function ResearchCaptcha({
+  username,
+  initialGetStartedHidden = false,
+  initialMode = "default",
+  canAdministerTests,
+  mfaEnrolled,
 }: {
-  className?: string;
-  hidden: boolean;
-  onChange: (next: boolean) => void;
+  username: string;
+  canAdministerTests: boolean;
+  mfaEnrolled: boolean;
+  /** The account's saved choice to hide the Get started guide, read on the server. */
+  initialGetStartedHidden?: boolean;
+  initialMode?: "default" | "mine";
 }) {
-  return (
-    <label className={`toggle-row ${className ?? ""}`.trim()}>
-      <input
-        type="checkbox"
-        checked={hidden}
-        onChange={(event) => onChange(event.target.checked)}
-      />
-      Hide the per-question countdown — every timing is still recorded
-    </label>
-  );
-}
+  const [getStartedHidden, setGetStartedHidden] = useState(initialGetStartedHidden);
 
-export function ResearchCaptcha() {
-  const [mode, setMode] = useState<"generate" | "load" | "resume" | "experiments">(
-    "generate",
+  /**
+   * Shows or hides the guide at once and saves the choice to the account, so it holds in every
+   * browser and later session. A failed save leaves the page as chosen; it is a display preference,
+   * and the next visit simply shows the last saved state.
+   */
+  function changeGetStartedHidden(hidden: boolean) {
+    setGetStartedHidden(hidden);
+    void fetch("/api/preferences", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ getStartedHidden: hidden }),
+    }).catch(() => undefined);
+  }
+
+  const [mode, setMode] = useState<"default" | "custom" | "resume" | "mine">(
+    initialMode,
   );
-  const [models, setModels] = useState<CatalogModel[]>([]);
+  const endpoints = useModelEndpoints();
+  /** Where this test's model requests go: "openrouter" or the user's institution group. */
+  const [endpoint, setEndpoint] = useState("openrouter");
+  const institution = endpoint !== "openrouter";
+  const endpointLabel = endpoints?.find((entry) => entry.id === endpoint)?.label ?? "OpenRouter";
+  /** The endpoint whose catalog `models` holds, so a switch knows to load the other one. */
+  const catalogEndpoint = useRef("openrouter");
+  /** A model chosen in a configuration whose endpoint's catalog has not loaded yet. */
+  const pendingModelId = useRef<string | null>(null);
+  /** Set when the restored setup named no endpoint, so a grouped user starts on their institution. */
+  const endpointDefaultPending = useRef(false);
+  const [models, setModels] = useState<CatalogModel[]>(FEATURED_MODELS);
   const [selectedModel, setSelectedModel] = useState<CatalogModel | null>(null);
   const [modelSearch, setModelSearch] = useState("");
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [pdfEngine, setPdfEngine] = useState<PdfEngine>("native");
-  const [blocks, setBlocks] = useState<QuestionBlockConfig[]>([
-    {
-      id: "initial-fill-block",
-      type: "fill_blank",
-      name: "",
-      count: 5,
-      distractorsPerBlank: 3,
-      timeLimitSeconds: null,
-      warmup: false,
-      prompt: DEFAULT_FILL_PROMPT,
-    },
-  ]);
-  const [randomize, setRandomize] = useState(false);
-  const [countdownHidden, setCountdownHidden] = useState(false);
+  /** Whether questions come from a manuscript PDF or a codebase. */
+  const [materialKind, setMaterialKind] = useState<MaterialKind>("pdf");
+  const [blocks, setBlocks] = useState<QuestionBlockConfig[]>(createDefaultStudyBlocks);
+  /** In-progress count text so clearing a card's question count does not snap to 0. */
+  const [countDrafts, setCountDrafts] = useState<Record<string, string>>({});
+  /** In-progress pool text so the absolute candidate count can also be cleared and retyped. */
+  const [poolSizeDrafts, setPoolSizeDrafts] = useState<Record<string, string>>({});
   /** Whole minutes in the form, seconds in the data. Empty means no overall limit. */
-  const [overallLimitMinutes, setOverallLimitMinutes] = useState("");
-  const [loadingModels, setLoadingModels] = useState(true);
+  const [overallLimitMinutes, setOverallLimitMinutes] = useState("30");
+  const [requireSeb, setRequireSeb] = useState(false);
+  const [gradingInstructions, setGradingInstructions] = useState(DEFAULT_GRADING_INSTRUCTIONS);
+  const [loadingModels, setLoadingModels] = useState(false);
   const [working, setWorking] = useState(false);
+  const [generationStatus, setGenerationStatus] = useState("");
+  const [generationNotice, setGenerationNotice] = useState<CreatedNotice | null>(null);
+  // Batch mode of the manuscript field: one test per manuscript, on the creator-uploads workflows.
+  const [batchManuscripts, setBatchManuscripts] = useState(false);
+  const [batchNotice, setBatchNotice] = useState<BatchNotice | null>(null);
   const [error, setError] = useState("");
+  const [failedGenerationJobId, setFailedGenerationJobId] = useState("");
+  // Which subtab of *New question set* was last open, so returning to the tab restores it.
+  const [newSetView, setNewSetView] = useState<"default" | "custom">("default");
+  // Question family cards on the Advanced subtab that are folded down to their header.
+  const [collapsedBlocks, setCollapsedBlocks] = useState<ReadonlySet<string>>(() => new Set());
+  const [sharingSetId, setSharingSetId] = useState("");
+  const [copiedSetId, setCopiedSetId] = useState("");
+  const [shareError, setShareError] = useState("");
   const [attempt, setAttempt] = useState<AttemptView | null>(null);
   /** Landing page for a question set that has not been served yet. */
   const [intro, setIntro] = useState<AttemptIntro | null>(null);
   const [outline, setOutline] = useState<AttemptOutline | null>(null);
   const [result, setResult] = useState<AssessmentResult | null>(null);
   const [setName, setSetName] = useState("");
-  const [savedSets, setSavedSets] = useState<QuestionSetListEntry[]>([]);
+  const [takerAllowlistText, setTakerAllowlistText] = useState("");
+  const [createdTests, setCreatedTests] = useState<CreatedTestEntry[]>([]);
+  // Tests ticked in Tests You've Created for CSV and PDF downloads.
+  const [selectedTestIds, setSelectedTestIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [preparingPdfs, setPreparingPdfs] = useState(false);
+  // A deleted test leaves the selection, so "Print selected" never counts a test that is gone.
+  useEffect(() => {
+    setSelectedTestIds((current) => {
+      const present = new Set(createdTests.map((test) => test.id));
+      const kept = [...current].filter((id) => present.has(id));
+      return kept.length === current.size ? current : new Set(kept);
+    });
+  }, [createdTests]);
   const [attemptList, setAttemptList] = useState<AttemptListEntry[]>([]);
+  const [myAssessments, setMyAssessments] = useState<AttemptListEntry[]>([]);
   const [catalogSearch, setCatalogSearch] = useState("");
+  const [catalogSort, setCatalogSort] = useState<CatalogSort>("newest");
   /** Attempt whose link is mid-update, so only that row's button shows a pending state. */
   const [togglingLinkId, setTogglingLinkId] = useState("");
   const [resettingId, setResettingId] = useState("");
+  const [expandedTestIds, setExpandedTestIds] = useState<Set<string>>(new Set());
+  const [allowlistOpenTestIds, setAllowlistOpenTestIds] = useState<Set<string>>(new Set());
   const [paperError, setPaperError] = useState("");
+  // Key problems found while generating or grading (a rejected or expired key), shown as a
+  // notification like every other page-wide message.
+  const [keyError, setKeyError] = useState("");
+  /** The API Access panel's own messages: failed saves and loads, and confirmed key changes. */
+  const [panelNotices, setPanelNotices] = useState<
+    Array<{ id: number; tone: "success" | "error"; message: string }>
+  >([]);
+  const nextPanelNoticeId = useRef(0);
+  const notifyFromPanel = useCallback((tone: "success" | "error", message: string) => {
+    nextPanelNoticeId.current += 1;
+    const id = nextPanelNoticeId.current;
+    setPanelNotices((current) => [...current, { id, tone, message }]);
+  }, []);
+  // A newly saved or connected key answers the last complaint about the old one.
+  useEffect(() => {
+    const clear = () => setKeyError("");
+    window.addEventListener("grecaptcha:openrouter-credential-changed", clear);
+    return () => window.removeEventListener("grecaptcha:openrouter-credential-changed", clear);
+  }, []);
   /** The set whose overview is open. Replaces the old inline rename in the list. */
   const [setOverview, setSetOverview] = useState<QuestionSetOverview | null>(null);
   /**
@@ -212,37 +609,15 @@ export function ResearchCaptcha() {
    * where a captured state value would be stale.
    */
   const layers = useRef<Array<"overview" | "outline" | "assessment">>([]);
-  const [experiments, setExperiments] = useState<ExperimentListEntry[]>([]);
-  const [allocation, setAllocation] = useState<ExperimentAllocation | null>(null);
-  const [ownSetId, setOwnSetId] = useState("");
-  const [foreignSetId, setForeignSetId] = useState("");
-  const [experimentSearch, setExperimentSearch] = useState("");
-  /** Set chosen in an unfilled block's picker, keyed by `experimentId:condition`. */
-  const [assignChoice, setAssignChoice] = useState<Record<string, string>>({});
-  const [assigningKey, setAssigningKey] = useState("");
-  /** Origin for participant links, from PUBLIC_BASE_URL; empty falls back to this origin. */
-  const [participantBaseUrl, setParticipantBaseUrl] = useState("");
-  /** Experiment whose session link was just copied, for the button's confirmation. */
-  const [copiedSessionId, setCopiedSessionId] = useState("");
-  /** Both blocks' reveal, shown once a chained run finishes. */
-  const [sessionResults, setSessionResults] = useState<{
-    participantId: string;
-    blocks: SessionBlock[];
-  } | null>(null);
-  /**
-   * The in-flight chained run. A ref, not state: it is read inside the callback handed to the
-   * workspace, where a captured state value would be stale by the time the block ends.
-   */
-  const chain = useRef<{
-    participantId: string;
-    remaining: Array<{ attemptId: string; label: string }>;
-    current: { attemptId: string; label: string } | null;
-    done: SessionBlock[];
-    total: number;
-  } | null>(null);
   const [templates, setTemplates] = useState<StudyTemplateSummary[]>([]);
   const [templateId, setTemplateId] = useState("");
+  // Invitations share the templates table but are tests, managed under Tests You've Created; the
+  // template card only offers saved question configurations.
+  const questionTemplates = templates.filter((template) => !isInvitationTemplate(template));
   const [templateName, setTemplateName] = useState("");
+  const [apiKeyPayer, setApiKeyPayer] = useState<ApiKeyPayer>("creator");
+  const [materialUploader, setMaterialUploader] =
+    useState<MaterialUploader>("creator");
   const [templateStatus, setTemplateStatus] = useState("");
   // Blocks autosaving until the stored draft has been applied, so the restore is never
   // overwritten by the component's own initial state.
@@ -251,25 +626,92 @@ export function ResearchCaptcha() {
   const currentConfig = useMemo<StudyTemplateConfig>(
     () => ({
       modelId: selectedModel?.id ?? "",
+      endpoint,
       pdfEngine,
+      materialKind,
       blocks,
-      randomize,
-      countdownHidden,
+      randomize: false,
       overallTimeLimitSeconds: overallLimitMinutes
         ? Number(overallLimitMinutes) * 60
         : null,
+      gradingInstructions,
+      requireSeb,
     }),
-    [selectedModel, pdfEngine, blocks, randomize, countdownHidden, overallLimitMinutes],
+    [selectedModel, endpoint, pdfEngine, materialKind, blocks, overallLimitMinutes, gradingInstructions, requireSeb, apiKeyPayer, materialUploader],
   );
+  // Batch applies only where the test creator supplies the manuscripts, and only to PDFs so far.
+  const isBatch = batchManuscripts && materialUploader === "creator";
+
+  /**
+   * Switches between a manuscript and a codebase. Question families and grading instructions still
+   * at the standard defaults for the old kind are swapped for the new kind's, since a manuscript's
+   * families make no sense for code; anything the creator has edited is kept as it is.
+   */
+  function chooseMaterialKind(next: MaterialKind) {
+    setPaperError("");
+    if (next === materialKind) return;
+    const from = standardDefaults(materialKind);
+    const to = standardDefaults(next);
+    const blocksUntouched = sameBlocks(blocks, from.blocks);
+    if (blocksUntouched) {
+      setBlocks(to.blocks);
+      setCountDrafts({});
+      setPoolSizeDrafts({});
+    }
+    if (gradingInstructions === from.gradingInstructions) {
+      setGradingInstructions(to.gradingInstructions);
+    }
+    setMaterialKind(next);
+    setTemplateStatus(
+      blocksUntouched
+        ? `Loaded the standard question families for ${next === "code" ? "a codebase" : "a manuscript"}.`
+        : `Kept your edited question families. They were set up before you chose ${
+            next === "code" ? "a codebase" : "a manuscript"
+          }, so check that their prompts fit it.`,
+    );
+  }
+  /**
+   * Switches where model requests go. The model list reloads for the new endpoint (its model names
+   * are its own), and API Access shows that endpoint's stored key. Takers never pay on an
+   * institution endpoint, so choosing one makes the creator the payer.
+   */
+  function chooseEndpoint(next: string) {
+    endpointDefaultPending.current = false;
+    if (next === endpoint) return;
+    setKeyError("");
+    setEndpoint(next);
+    const label = endpoints?.find((entry) => entry.id === next)?.label ?? "OpenRouter";
+    if (next !== "openrouter" && apiKeyPayer === "taker") {
+      setApiKeyPayer("creator");
+      setTemplateStatus(
+        `Switched to ${label}. Tests on ${label} are paid for with your key, so you now pay instead of test takers.`,
+      );
+    } else {
+      setTemplateStatus(`Switched to ${label}: models and keys now come from ${label}.`);
+    }
+  }
 
   function applyConfig(config: StudyTemplateConfig, catalog: CatalogModel[]) {
+    setRequireSeb(config.requireSeb ?? false);
+    const configEndpoint = endpointOf(config);
+    endpointDefaultPending.current = !config.endpoint;
+    setEndpoint(configEndpoint);
     setPdfEngine(config.pdfEngine);
+    setMaterialKind(materialKindOf(config));
     setBlocks(config.blocks);
-    setRandomize(config.randomize);
-    setCountdownHidden(config.countdownHidden);
+    setCountDrafts({});
+    setPoolSizeDrafts({});
     setOverallLimitMinutes(
       config.overallTimeLimitSeconds ? String(Math.round(config.overallTimeLimitSeconds / 60)) : "",
     );
+    // A setup saved before grading instructions existed starts from the defaults; one whose box
+    // was deliberately emptied stays empty.
+    setGradingInstructions(config.gradingInstructions ?? DEFAULT_GRADING_INSTRUCTIONS);
+    if (configEndpoint !== catalogEndpoint.current) {
+      // The other endpoint's catalog loads next; its model is picked once it arrives.
+      pendingModelId.current = config.modelId || null;
+      return true;
+    }
     const match = catalog.find((model) => model.id === config.modelId);
     if (match) {
       setSelectedModel(match);
@@ -279,13 +721,9 @@ export function ResearchCaptcha() {
   }
 
   useEffect(() => {
+    if (!canAdministerTests) return;
     let active = true;
-    Promise.allSettled([
-      fetch("/api/openrouter/models").then(async (response) => {
-        const payload = await response.json();
-        if (!response.ok) throw new Error(payload.error ?? "Unable to load models.");
-        return payload.models as CatalogModel[];
-      }),
+    Promise.all([
       fetch("/api/templates").then(async (response) => {
         const payload = await response.json();
         if (!response.ok) throw new Error(payload.error ?? "Unable to load templates.");
@@ -294,37 +732,54 @@ export function ResearchCaptcha() {
           draft: StudyTemplateConfig | null;
         };
       }),
+      completeOpenRouterOAuth().catch((caught) => {
+        if (active) reportError(caught, "Unable to connect the OpenRouter key.");
+        return null;
+      }),
+      fetchCatalog("openrouter"),
     ])
-      .then(([modelResult, templateResult]) => {
+      .then(([stored, connected, catalog]) => {
         if (!active) return;
-        const catalog = modelResult.status === "fulfilled" ? modelResult.value : [];
         setModels(catalog);
-        if (modelResult.status === "rejected") {
-          setError(
-            modelResult.reason instanceof Error
-              ? modelResult.reason.message
-              : "Unable to load models.",
-          );
+        // OpenRouter sign-in keys live in the browser. A setup saved for an institution endpoint
+        // has that endpoint's catalog loaded once the configuration is applied.
+        if (endpointOf(stored.draft) === "openrouter") {
+          if (connected && "key" in connected) {
+            void loadModelCatalog(connected.key, "oauth");
+          } else {
+            const browserKey = readBrowserOpenRouterKey(username);
+            if (browserKey) {
+              void loadModelCatalog(browserKey.key, "oauth");
+            }
+          }
         }
+        if (!stored.draft) endpointDefaultPending.current = true;
+        setTemplates(stored.templates ?? []);
 
-        const stored =
-          templateResult.status === "fulfilled" ? templateResult.value : null;
-        setTemplates(stored?.templates ?? []);
-
-        // Restoring the draft must win over the default model pick, so both fetches are
-        // resolved together rather than racing to set the selection.
-        const restoredModel = stored?.draft ? applyConfig(stored.draft, catalog) : false;
+        // Preserve real edits, but replace the untouched starter used before the public
+        // default template existed.
+        const legacyDraft = stored.draft && isLegacyStarterTemplate(stored.draft);
+        const draft = legacyDraft
+          ? createDefaultStudyTemplate(stored.draft?.modelId ?? "")
+          : stored.draft;
+        const restoredModel = draft ? applyConfig(draft, catalog) : false;
         if (!restoredModel && catalog.length) {
-          const preferred =
-            catalog.find((model) => model.id === "google/gemini-3.7-flash") ??
-            catalog.find((model) => /anthropic\/claude.*sonnet/i.test(model.id)) ??
-            catalog.find((model) => model.recommended) ??
-            catalog[0] ??
-            null;
+          const preferred = preferredModel(catalog);
           setSelectedModel(preferred);
           setModelSearch(preferred?.name ?? "");
         }
-        if (stored?.draft) setTemplateStatus("Restored your last configuration.");
+        if (legacyDraft) {
+          setTemplateStatus(
+            "Updated the old starter configuration to the standard default template.",
+          );
+        } else if (!stored.draft) {
+          setTemplateStatus(
+            "Starting from the standard default template. Edit any setting below.",
+          );
+        }
+      })
+      .catch((caught) => {
+        if (active) setError(userFacingMessage(caught, "Unable to initialize."));
       })
       .finally(() => {
         if (!active) return;
@@ -334,11 +789,11 @@ export function ResearchCaptcha() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [canAdministerTests]);
 
   // Autosave the working configuration so a reload or a server restart resumes it.
   useEffect(() => {
-    if (!restored) return;
+    if (!canAdministerTests || !restored) return;
     const timer = window.setTimeout(() => {
       void fetch("/api/templates", {
         method: "PUT",
@@ -349,157 +804,368 @@ export function ResearchCaptcha() {
       });
     }, 600);
     return () => window.clearTimeout(timer);
-  }, [currentConfig, restored]);
+  }, [currentConfig, restored, canAdministerTests]);
 
   useEffect(() => {
     if (
+      !institution &&
       pdfEngine === "native" &&
       selectedModel &&
       !selectedModel.inputModalities.includes("file")
     ) {
       setPdfEngine("cloudflare-ai");
     }
-  }, [pdfEngine, selectedModel]);
+  }, [institution, pdfEngine, selectedModel]);
 
-  const filteredModels = useMemo(() => {
-    const query = modelSearch.trim().toLowerCase();
-    return models
-      .filter(
-        (model) =>
-          !query ||
-          model.name.toLowerCase().includes(query) ||
-          model.id.toLowerCase().includes(query),
-      )
-      .slice(0, 60);
-  }, [modelSearch, models]);
+  // A grouped user whose setup names no endpoint starts on their institution; an endpoint the user
+  // may no longer use (removed from their group) falls back to OpenRouter.
+  useEffect(() => {
+    if (!restored || !endpoints) return;
+    if (!endpoints.some((entry) => entry.id === endpoint)) {
+      setEndpoint("openrouter");
+      setTemplateStatus("Your account is no longer set up for that endpoint, so this setup now uses OpenRouter.");
+    } else if (endpointDefaultPending.current && endpoints.length > 1 && apiKeyPayer === "creator") {
+      setEndpoint(endpoints[1].id);
+    }
+    endpointDefaultPending.current = false;
+  }, [restored, endpoints, endpoint, apiKeyPayer]);
+
+  // Loads the chosen endpoint's catalog after a switch, keeping the model a restored setup named.
+  useEffect(() => {
+    if (!restored || catalogEndpoint.current === endpoint) return;
+    const requested = endpoint;
+    catalogEndpoint.current = requested;
+    setLoadingModels(true);
+    void fetchCatalog(requested)
+      .then((catalog) => {
+        // A later switch owns the list now.
+        if (catalogEndpoint.current !== requested) return;
+        setModels(catalog);
+        const wanted = pendingModelId.current;
+        pendingModelId.current = null;
+        const next = (wanted && catalog.find((model) => model.id === wanted)) || preferredModel(catalog);
+        setSelectedModel(next);
+        setModelSearch(next?.name ?? "");
+      })
+      .finally(() => {
+        if (catalogEndpoint.current === requested) setLoadingModels(false);
+      });
+  }, [endpoint, restored]);
+
+  // An institution's catalog is read with the creator's stored key, so it is read again when that
+  // key is saved or removed.
+  useEffect(() => {
+    if (!institution) return;
+    const listener = () => {
+      const requested = endpoint;
+      void fetchCatalog(requested).then((catalog) => {
+        if (catalogEndpoint.current !== requested) return;
+        setModels(catalog);
+        setSelectedModel((current) => {
+          const next = (current && catalog.find((model) => model.id === current.id)) || preferredModel(catalog);
+          setModelSearch(next?.name ?? "");
+          return next;
+        });
+      });
+    };
+    window.addEventListener("grecaptcha:openrouter-credential-changed", listener);
+    return () => window.removeEventListener("grecaptcha:openrouter-credential-changed", listener);
+  }, [institution, endpoint]);
+
+  async function loadModelCatalog(
+    requestedKey: string,
+    requestedSource: KeySource,
+  ) {
+    if (!requestedKey) {
+      setError("Paste or connect an OpenRouter API key before loading models.");
+      return;
+    }
+    setLoadingModels(true);
+    setError("");
+    try {
+      const keyForRequest =
+        requestedSource === "oauth"
+          ? (await validateBrowserOpenRouterKey()).key
+          : requestedKey;
+      const response = await fetch("/api/openrouter/models", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ openrouterApiKey: keyForRequest, keySource: requestedSource }),
+      });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.error ?? "Unable to load models.");
+      // Browser keys are OpenRouter's; a switch to an institution meanwhile owns the list.
+      if (catalogEndpoint.current !== "openrouter") return;
+      const catalog = withFeaturedModels(payload.models as CatalogModel[]);
+      setModels(catalog);
+      const refreshedSelection = selectedModel
+        ? catalog.find((model) => model.id === selectedModel.id) ?? selectedModel
+        : preferredModel(catalog);
+      setSelectedModel(refreshedSelection);
+      setModelSearch(refreshedSelection?.name ?? "");
+    } catch (caught) {
+      setError(userFacingMessage(caught, "Unable to load models."));
+    } finally {
+      setLoadingModels(false);
+    }
+  }
 
   const refreshCatalog = useCallback(async () => {
-    const [setsResult, attemptsResult, experimentsResult] = await Promise.allSettled([
-      fetch("/api/question-sets").then((response) => response.json()),
-      fetch("/api/attempts").then((response) => response.json()),
-      fetch("/api/experiments").then((response) => response.json()),
+    const [createdResult, attemptsResult, mineResult] = await Promise.allSettled([
+      canAdministerTests ? fetch("/api/created-tests").then((response) => response.json()) : Promise.resolve(null),
+      canAdministerTests ? fetch("/api/attempts").then((response) => response.json()) : Promise.resolve(null),
+      fetch("/api/attempts/mine").then((response) => response.json()),
     ]);
-    if (setsResult.status === "fulfilled" && setsResult.value.sets) {
-      setSavedSets(setsResult.value.sets as QuestionSetListEntry[]);
+    if (createdResult.status === "fulfilled" && createdResult.value?.tests) {
+      setCreatedTests(createdResult.value?.tests as CreatedTestEntry[]);
     }
-    if (attemptsResult.status === "fulfilled" && attemptsResult.value.attempts) {
-      setAttemptList(attemptsResult.value.attempts as AttemptListEntry[]);
+    if (attemptsResult.status === "fulfilled" && attemptsResult.value?.attempts) {
+      setAttemptList(attemptsResult.value?.attempts as AttemptListEntry[]);
     }
-    if (experimentsResult.status === "fulfilled" && experimentsResult.value.experiments) {
-      setExperiments(experimentsResult.value.experiments as ExperimentListEntry[]);
-      setAllocation(experimentsResult.value.allocation as ExperimentAllocation);
-      setParticipantBaseUrl((experimentsResult.value.participantBaseUrl as string) ?? "");
+    if (mineResult.status === "fulfilled" && mineResult.value.attempts) {
+      setMyAssessments(mineResult.value.attempts as AttemptListEntry[]);
     }
-  }, []);
+  }, [canAdministerTests]);
+
+  const onAttemptImported = useCallback((questionSetId: string) => {
+    setExpandedTestIds((current) => new Set([...current, questionSetId]));
+    void refreshCatalog();
+    void fetch(`/api/question-sets/${encodeURIComponent(questionSetId)}`)
+      .then(async (response) => {
+        if (!response.ok) return;
+        const { overview } = await response.json() as { overview: QuestionSetOverview };
+        setSetOverview((current) => current?.id === questionSetId
+          ? { ...current, attemptCount: overview.attemptCount }
+          : current);
+      })
+      .catch(() => undefined);
+  }, [refreshCatalog]);
 
   // Reload the lists whenever a browsing tab is opened, so a set generated moments ago and
   // an attempt just answered on this laptop both appear without a page refresh.
   useEffect(() => {
-    if (mode === "generate") return;
     void refreshCatalog();
   }, [mode, refreshCatalog]);
 
-  const visibleSets = useMemo(() => {
+  const sortedCreatedTests = useMemo(
+    () =>
+      sortCatalog(createdTests, catalogSort, {
+        name: (test) => test.name,
+        date: (test) => test.createdAt,
+        attempts: (test) => test.attempts.length,
+      }),
+    [createdTests, catalogSort],
+  );
+
+  const sortedMyAssessments = useMemo(
+    () =>
+      sortCatalog(myAssessments, catalogSort, {
+        name: (entry) => entry.setLabel,
+        date: (entry) => entry.completedAt ?? entry.createdAt,
+        score: (entry) => entry.score,
+      }),
+    [myAssessments, catalogSort],
+  );
+
+  const visibleCreatedTests = useMemo(() => {
     const query = catalogSearch.trim().toLowerCase();
-    if (!query) return savedSets;
-    return savedSets.filter((set) =>
-      [set.label, set.paperName, set.modelId, set.id].some((field) =>
-        field.toLowerCase().includes(query),
-      ),
-    );
-  }, [catalogSearch, savedSets]);
-
-  /**
-   * The stratum the next experiment will get, repeated on the picker's own label. The notice
-   * above the pickers says the same thing, deliberately: this is the field where choosing the
-   * wrong paper actually costs something.
-   */
-  const stratumNote = !allocation
-    ? ""
-    : allocation.nextForeignStratum === "in_field"
-      ? "use an in-field paper"
-      : allocation.nextForeignStratum === "out_of_field"
-        ? "use an out-of-field paper"
-        : "in-field or out-of-field";
-
-  const visibleExperiments = useMemo(() => {
-    const query = experimentSearch.trim().toLowerCase();
-    if (!query) return experiments;
-    return experiments.filter((entry) =>
-      [
-        entry.participantId,
-        FOREIGN_STRATUM_LABELS[entry.foreignStratum],
-        ...entry.attempts.flatMap((row) => [row.setLabel, row.paperName]),
-      ].some((field) => field.toLowerCase().includes(query)),
-    );
-  }, [experimentSearch, experiments]);
-
-  const visibleAttempts = useMemo(() => {
-    const query = catalogSearch.trim().toLowerCase();
-    if (!query) return attemptList;
-    return attemptList.filter((entry) =>
-      [entry.setLabel, entry.paperName, entry.status, entry.id].some((field) =>
-        field.toLowerCase().includes(query),
-      ),
-    );
-  }, [catalogSearch, attemptList]);
-
-  async function startFromSet(questionSetId: string) {
-    setWorking(true);
-    setError("");
-    try {
-      const response = await fetch(
-        `/api/question-sets/${encodeURIComponent(questionSetId)}/attempts`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ randomize, countdownHidden }),
-        },
+    if (!query) return sortedCreatedTests;
+    return sortedCreatedTests.filter((test) => {
+      const parentMatches = [
+        test.name,
+        test.modelId,
+        test.apiKeyPayer,
+        test.materialUploader,
+        materialKindLabel(test.materialKind),
+        test.id,
+      ].some((field) => field.toLowerCase().includes(query));
+      return (
+        parentMatches ||
+        test.attempts.some((entry) =>
+          [
+            entry.setLabel,
+            entry.paperName,
+            entry.status,
+            entry.id,
+            entry.takerUsername ?? "",
+          ].some((field) => field.toLowerCase().includes(query)),
+        )
       );
-      const payload = await response.json();
-      if (!response.ok) throw new Error(payload.error ?? "Unable to load question set.");
-      await showSummary(payload.attemptId as string);
+    });
+  }, [catalogSearch, sortedCreatedTests]);
+
+  const visibleMyAssessments = useMemo(() => {
+    const query = catalogSearch.trim().toLowerCase();
+    if (!query) return sortedMyAssessments;
+    return sortedMyAssessments.filter((entry) =>
+      [
+        entry.setLabel,
+        entry.paperName,
+        entry.status,
+        materialKindLabel(entry.materialKind),
+        entry.id,
+      ].some((field) =>
+        field.toLowerCase().includes(query),
+      ),
+    );
+  }, [catalogSearch, sortedMyAssessments]);
+
+  async function manageCreatedTestInvitation(test: CreatedTestEntry, revoke = false) {
+    setSharingSetId(test.id);
+    setShareError("");
+    try {
+      if (revoke) {
+        const response = await fetch(
+          `/api/templates/${encodeURIComponent(test.id)}/invite-share`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ enabled: false }),
+          },
+        );
+        const payload = await response.json();
+        if (!response.ok) throw new Error(payload.error ?? "Unable to revoke the invitation.");
+        setTemplates((current) =>
+          current.map((template) =>
+            template.id === test.id ? { ...template, invitationShareToken: null } : template,
+          ),
+        );
+        setTemplateStatus("Invitation revoked.");
+        await refreshCatalog();
+        return;
+      }
+
+      let participantPath = test.invitationPath;
+      if (!participantPath) {
+        const isTemplate =
+          test.apiKeyPayer !== "creator" || test.materialUploader !== "creator";
+        const endpoint =
+          !isTemplate
+            ? `/api/question-sets/${encodeURIComponent(test.id)}/share`
+            : `/api/templates/${encodeURIComponent(test.id)}/invite-share`;
+        const response = await fetch(endpoint, {
+          method: "POST",
+          ...(isTemplate
+            ? {
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ enabled: true }),
+              }
+            : {}),
+        });
+        const payload = await response.json();
+        if (!response.ok) throw new Error(payload.error ?? "Unable to create the invitation.");
+        participantPath = String(payload.participantPath ?? "");
+        if (!participantPath) throw new Error("The invitation link was not returned.");
+        if (isTemplate) {
+          setTemplates((current) =>
+            current.map((template) =>
+              template.id === test.id
+                ? {
+                    ...template,
+                    invitationShareToken: payload.invitationShareToken ?? null,
+                  }
+                : template,
+            ),
+          );
+        }
+        await refreshCatalog();
+      }
+      const link = new URL(participantPath, window.location.origin).toString();
+      if (await tryCopyToClipboard(link)) {
+        setCopiedSetId(test.id);
+        window.setTimeout(() => setCopiedSetId(""), 2_000);
+      } else {
+        // Refused because the click was too long ago by the time the link was ready; the link
+        // now exists, so pressing the button again copies it straight away.
+        setShareError(`The link is ready but could not be copied automatically: ${link}`);
+      }
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Unable to load question set.");
+      setShareError(userFacingMessage(caught, "Unable to manage the invitation."));
     } finally {
-      setWorking(false);
+      setSharingSetId("");
     }
   }
 
-  /**
-   * Deleting a set cascades to its attempts and their answers, so the confirmation names
-   * exactly what goes with it rather than asking a bare "are you sure".
-   */
-  async function deleteSet(set: QuestionSetListEntry) {
-    const consequence = set.attemptCount
-      ? `\n\nThis also deletes its ${set.attemptCount} ${
-          set.attemptCount === 1 ? "attempt" : "attempts"
-        } and every answer and timing recorded in them.`
-      : "\n\nIt has no attempts, so no response data is affected.";
-    if (!window.confirm(`Delete the set “${set.label}”?${consequence}\n\nThis cannot be undone.`)) {
+  async function activateAndCopyQuestionSetLink(questionSetId: string): Promise<CreatedNotice> {
+    const link = await activateQuestionSetLink(questionSetId);
+    return { link, copied: await tryCopyToClipboard(link) };
+  }
+
+  async function activateQuestionSetLink(questionSetId: string): Promise<string> {
+    const response = await fetch(
+      `/api/question-sets/${encodeURIComponent(questionSetId)}/share`,
+      { method: "POST" },
+    );
+    const payload = (await response.json()) as {
+      error?: string;
+      participantPath?: string;
+    };
+    if (!response.ok) {
+      throw new Error(payload.error ?? "Unable to activate the assessment link.");
+    }
+    if (!payload.participantPath) {
+      throw new Error("The assessment link was not returned.");
+    }
+    return new URL(payload.participantPath, window.location.origin).toString();
+  }
+
+  async function deleteCreatedTest(test: CreatedTestEntry) {
+    const count = test.attempts.length;
+    const consequence = count
+      ? `This also permanently deletes ${count} ${
+          count === 1 ? "attempt" : "attempts"
+        }, including every answer, grade, timing, and feedback entry.`
+      : "No attempts or response data are attached to it.";
+    if (
+      !window.confirm(
+        `Delete the test “${test.name}”?\n\n${consequence}\n\nThis cannot be undone.`,
+      )
+    ) {
       return;
     }
     setError("");
     try {
-      const response = await fetch(`/api/question-sets/${encodeURIComponent(set.id)}`, {
-        method: "DELETE",
-      });
+      const isTemplate =
+        test.apiKeyPayer !== "creator" || test.materialUploader !== "creator";
+      const endpoint =
+        !isTemplate
+          ? `/api/question-sets/${encodeURIComponent(test.id)}`
+          : `/api/templates/${encodeURIComponent(test.id)}`;
+      const response = await fetch(endpoint, { method: "DELETE" });
       const payload = await response.json();
-      if (!response.ok) throw new Error(payload.error ?? "Unable to delete the set.");
+      if (!response.ok) throw new Error(payload.error ?? "Unable to delete the test.");
+      if (isTemplate) {
+        setTemplates((current) => current.filter((template) => template.id !== test.id));
+        if (templateId === test.id) setTemplateId("");
+      }
+      setExpandedTestIds((current) => {
+        const next = new Set(current);
+        next.delete(test.id);
+        return next;
+      });
+      setAllowlistOpenTestIds((current) => {
+        const next = new Set(current);
+        next.delete(test.id);
+        return next;
+      });
       await refreshCatalog();
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Unable to delete the set.");
+      setError(userFacingMessage(caught, "Unable to delete the test."));
     }
   }
 
-  async function deleteAttemptRow(entry: AttemptListEntry) {
+  async function deleteAttemptRow(entry: CreatedTestEntry["attempts"][number]) {
     const state =
       entry.status === "graded"
         ? `It is graded${entry.score === null ? "" : ` at ${entry.score}%`}.`
         : `${entry.answeredCount} of ${entry.totalQuestions} questions are answered.`;
+    const material = entry.materialKind === "code" ? "code archive" : "PDF";
+    const sourceMessage = entry.deletesSet
+      ? `This is the last attempt using this question set. Its generated questions and uploaded ${material} will also be deleted.`
+      : `The question set and its ${material} will be kept.`;
     if (
       !window.confirm(
-        `Delete this attempt of “${entry.setLabel}”?\n\n${state} Its answers and timings will be removed. The question set itself is kept.\n\nThis cannot be undone.`,
+        `Delete this attempt of “${entry.setLabel}”?\n\n${state} Its answers, timings, grades, and feedback will be deleted. ${sourceMessage}\n\nThis cannot be undone.`,
       )
     ) {
       return;
@@ -513,7 +1179,7 @@ export function ResearchCaptcha() {
       if (!response.ok) throw new Error(payload.error ?? "Unable to delete the attempt.");
       await refreshCatalog();
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Unable to delete the attempt.");
+      setError(userFacingMessage(caught, "Unable to delete the attempt."));
     }
   }
 
@@ -523,8 +1189,7 @@ export function ResearchCaptcha() {
    * The confirmation spells out what is destroyed rather than asking a bare "are you sure",
    * because none of it is recoverable and a graded attempt loses a whole session's data. It also
    * says what is *kept* — the link and the question order — since that is the reason to reset
-   * rather than delete, and the only route back for an experiment block, which cannot be deleted
-   * on its own.
+   * rather than delete.
    */
   async function resetAttemptRow(row: {
     id: string;
@@ -540,7 +1205,7 @@ export function ResearchCaptcha() {
         : `${row.answeredCount} of ${row.totalQuestions} questions are answered. Those answers and their timings will be destroyed.`;
     if (
       !window.confirm(
-        `Reset this attempt of \u201c${row.setLabel}\u201d?\n\n${state}\n\nThe link and the question order stay the same, so it can be run again from the beginning. The link is disabled by the reset \u2014 enable it when the participant is ready to start.\n\nThis cannot be undone.`,
+        `Reset this attempt of \u201c${row.setLabel}\u201d?\n\n${state}\n\nThe question order stays the same, and the attempt can be run again from the beginning.\n\nThis cannot be undone.`,
       )
     ) {
       return;
@@ -555,7 +1220,7 @@ export function ResearchCaptcha() {
       if (!response.ok) throw new Error(payload.error ?? "Unable to reset the attempt.");
       await refreshCatalog();
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Unable to reset the attempt.");
+      setError(userFacingMessage(caught, "Unable to reset the attempt."));
     } finally {
       setResettingId("");
     }
@@ -580,137 +1245,16 @@ export function ResearchCaptcha() {
       setAttemptList((current) =>
         current.map((row) => (row.id === entry.id ? { ...row, linkEnabled } : row)),
       );
-      setExperiments((current) =>
-        current.map((experiment) => ({
-          ...experiment,
-          attempts: experiment.attempts.map((row) =>
-            row.attemptId === entry.id ? { ...row, linkEnabled } : row,
-          ),
-        })),
-      );
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Unable to update the link.");
+      setError(userFacingMessage(caught, "Unable to update the link."));
     } finally {
       setTogglingLinkId("");
     }
   }
 
-  /** Attaches a paper to an unfilled block, which creates that block's attempt. */
-  async function assignPaper(
-    entry: ExperimentListEntry,
-    condition: "own" | "foreign",
-    questionSetId: string,
-  ) {
-    const key = `${entry.id}:${condition}`;
-    setAssigningKey(key);
-    setError("");
-    try {
-      const response = await fetch(`/api/experiments/${encodeURIComponent(entry.id)}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ condition, questionSetId }),
-      });
-      const payload = await response.json();
-      if (!response.ok) throw new Error(payload.error ?? "Unable to assign the paper.");
-      setAssignChoice((current) => ({ ...current, [key]: "" }));
-      await refreshCatalog();
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Unable to assign the paper.");
-    } finally {
-      setAssigningKey("");
-    }
-  }
-
-  /**
-   * Copies the chained link for an experiment: one URL that runs both blocks in order.
-   *
-   * Only offered once both blocks' links are enabled. A chained link that runs into a disabled
-   * block leaves the participant stranded on a "not open yet" page halfway through a session,
-   * which is worse than not handing out the link at all.
-   */
-  async function copySessionLink(entry: ExperimentListEntry) {
-    const origin = participantBaseUrl || window.location.origin;
-    const link = `${origin}/experiment/${entry.id}`;
-    setError("");
-    try {
-      await navigator.clipboard.writeText(link);
-      setCopiedSessionId(entry.id);
-      window.setTimeout(() => setCopiedSessionId(""), 2000);
-    } catch {
-      setError(`Could not copy automatically. The session link is ${link}`);
-    }
-  }
-
-  /**
-   * Runs an experiment's blocks back to back.
-   *
-   * The queue lives in a ref rather than in state: it is read from inside a callback handed to
-   * the workspace, and a ref cannot go stale between the render that created that callback and
-   * the moment the block finishes.
-   */
-  async function runExperiment(entry: ExperimentListEntry) {
-    const ordered = [...entry.attempts].sort((a, b) => a.blockPosition - b.blockPosition);
-    chain.current = {
-      participantId: entry.participantId,
-      remaining: ordered.map((row) => ({
-        attemptId: row.attemptId,
-        label: `Block ${row.blockPosition} · ${CONDITION_LABELS[row.condition]}`,
-      })),
-      current: null,
-      done: [],
-      total: ordered.length,
-    };
-    setWorking(true);
-    setError("");
-    try {
-      await openNextBlock();
-    } catch (caught) {
-      chain.current = null;
-      setError(caught instanceof Error ? caught.message : "Unable to start the experiment.");
-    } finally {
-      setWorking(false);
-    }
-  }
-
-  /**
-   * Opens the next block that still needs answering, on its landing page. A block that is
-   * already graded is collected and stepped over, so the button resumes a half-finished session
-   * and doubles as the reveal for one that is complete.
-   */
-  async function openNextBlock() {
-    const session = chain.current;
-    if (!session) return;
-
-    while (session.remaining.length > 0) {
-      const next = session.remaining[0];
-      const entry = await loadAttemptEntry(next.attemptId);
-      if (entry.kind === "closed") throw new Error(entry.message);
-
-      session.remaining.shift();
-      if (entry.kind === "result") {
-        session.done.push({ label: next.label, result: entry.result });
-        continue;
-      }
-      // Held so the finished block can be labelled once it is graded.
-      session.current = next;
-      showEntry(entry);
-      window.scrollTo({ top: 0, behavior: "smooth" });
-      return;
-    }
-
-    // Every block is graded: show the whole session's reveal. Still the assessment layer, so
-    // Back leaves for the dashboard rather than returning to a block that is over.
-    pushLayer("assessment");
-    setAttempt(null);
-    setIntro(null);
-    setSessionResults({ participantId: session.participantId, blocks: session.done });
-    chain.current = null;
-    window.scrollTo({ top: 0, behavior: "smooth" });
-  }
-
   /** Shows whichever screen an attempt is due: its landing page, or the current question. */
   function showEntry(entry: AttemptEntry) {
-    if (entry.kind !== "closed") pushLayer("assessment");
+    if (entry.kind !== "closed" && entry.kind !== "notAllowed") pushLayer("assessment");
     if (entry.kind === "intro") {
       setAttempt(null);
       setIntro(entry.intro);
@@ -721,6 +1265,11 @@ export function ResearchCaptcha() {
       setIntro(null);
       setAttempt(null);
       setResult(entry.result);
+    } else if (entry.kind === "pending") {
+      setIntro(null);
+      setAttempt(null);
+      setOutline(null);
+      setError("This assessment is awaiting evaluation.");
     } else {
       setError(entry.message);
     }
@@ -741,82 +1290,6 @@ export function ResearchCaptcha() {
     const entry = await serveAttempt(attemptId);
     showEntry(entry);
     window.scrollTo({ top: 0, behavior: "smooth" });
-  }
-
-  /** A block finished. Its result is held back and the next paper starts immediately. */
-  async function advanceChain(graded: AssessmentResult) {
-    const session = chain.current;
-    if (!session) return setResult(graded);
-    session.done.push({ label: session.current?.label ?? "Assessment", result: graded });
-    session.current = null;
-    try {
-      await openNextBlock();
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Unable to open the next block.");
-    }
-  }
-
-  async function createExperiment() {
-    // Either paper may be left unset: the experiment reserves the participant ID and the
-    // allocation, and the banks are attached from the card as they are generated.
-    if (ownSetId && ownSetId === foreignSetId) {
-      setError("The own paper and the unfamiliar paper must be different question sets.");
-      return;
-    }
-    setWorking(true);
-    setError("");
-    try {
-      const response = await fetch("/api/experiments", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ownQuestionSetId: ownSetId || null,
-          foreignQuestionSetId: foreignSetId || null,
-          randomize,
-          countdownHidden,
-        }),
-      });
-      const payload = await response.json();
-      if (!response.ok) throw new Error(payload.error ?? "Unable to create the experiment.");
-      setOwnSetId("");
-      setForeignSetId("");
-      await refreshCatalog();
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Unable to create the experiment.");
-    } finally {
-      setWorking(false);
-    }
-  }
-
-  /**
-   * Deleting an experiment takes both attempts with it, so the confirmation counts the answers
-   * at stake rather than asking a bare "are you sure".
-   */
-  async function deleteExperimentRow(entry: ExperimentListEntry) {
-    const answers = entry.attempts.reduce((total, row) => total + row.answeredCount, 0);
-    const consequence = answers
-      ? `\n\nThis deletes both attempts and the ${answers} ${
-          answers === 1 ? "answer" : "answers"
-        } already submitted across them, with their timings.`
-      : "\n\nNeither attempt has any submitted answers, so no response data is affected.";
-    if (
-      !window.confirm(
-        `Delete the experiment for participant ${entry.participantId}?${consequence}\n\nThe two question sets are kept.\n\nThis cannot be undone.`,
-      )
-    ) {
-      return;
-    }
-    setError("");
-    try {
-      const response = await fetch(`/api/experiments/${encodeURIComponent(entry.id)}`, {
-        method: "DELETE",
-      });
-      const payload = await response.json();
-      if (!response.ok) throw new Error(payload.error ?? "Unable to delete the experiment.");
-      await refreshCatalog();
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Unable to delete the experiment.");
-    }
   }
 
   /**
@@ -845,8 +1318,6 @@ export function ResearchCaptcha() {
       setIntro(null);
       setAttempt(null);
       setResult(null);
-      setSessionResults(null);
-      chain.current = null;
     }
   }, []);
 
@@ -879,6 +1350,53 @@ export function ResearchCaptcha() {
   }, [refreshCatalog]);
 
   /** Opens a saved set's contents without creating an attempt to see them. */
+  /**
+   * The question sets behind a created test: its own set when the creator provides the material,
+   * otherwise the separate set generated for each taker who has started it.
+   */
+  function questionSetIdsFor(test: CreatedTestEntry): string[] {
+    if (test.apiKeyPayer === "creator" && test.materialUploader === "creator") return [test.id];
+    return [...new Set(test.attempts.map((entry) => entry.questionSetId))];
+  }
+
+  /** The selected tests for CSV and PDF downloads. */
+  function testsToActOn() {
+    return createdTests.filter((test) => selectedTestIds.has(test.id));
+  }
+
+  function toggleTestSelected(id: string) {
+    setSelectedTestIds((current) => {
+      const next = new Set(current);
+      if (!next.delete(id)) next.add(id);
+      return next;
+    });
+  }
+
+  function exportAttempts() {
+    const sets = testsToActOn().flatMap(questionSetIdsFor);
+    window.location.href = `/api/export/answers?sets=${encodeURIComponent(sets.join(","))}`;
+  }
+
+  async function downloadSelectedPdfs() {
+    const ids = [...new Set(testsToActOn().flatMap(questionSetIdsFor))];
+    setShareError("");
+    if (ids.length === 0) {
+      setShareError(
+        "Nothing to download yet. A test where takers upload their own paper has no questions " +
+          "until someone starts it.",
+      );
+      return;
+    }
+    setPreparingPdfs(true);
+    try {
+      await downloadQuestionPdfs({ format: "zip", ids });
+    } catch (caught) {
+      setShareError(userFacingMessage(caught, "Unable to download the question PDFs."));
+    } finally {
+      setPreparingPdfs(false);
+    }
+  }
+
   async function showSetOverview(id: string) {
     setWorking(true);
     setError("");
@@ -890,7 +1408,7 @@ export function ResearchCaptcha() {
       pushLayer("overview");
       window.scrollTo({ top: 0, behavior: "smooth" });
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Unable to load the set.");
+      setError(userFacingMessage(caught, "Unable to load the set."));
     } finally {
       setWorking(false);
     }
@@ -912,7 +1430,7 @@ export function ResearchCaptcha() {
     try {
       await showSummary(attemptId);
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Unable to open the attempt.");
+      setError(userFacingMessage(caught, "Unable to open the attempt."));
     } finally {
       setWorking(false);
     }
@@ -925,7 +1443,8 @@ export function ResearchCaptcha() {
       const response = await fetch("/api/templates", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: templateName, config: currentConfig }),
+        // Only the question configuration: a saved template carries no workflow or allowed users.
+        body: JSON.stringify({ name: templateName, config: { ...currentConfig, requireSeb: false } }),
       });
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.error ?? "Unable to save the template.");
@@ -935,7 +1454,7 @@ export function ResearchCaptcha() {
       setTemplateName("");
       setTemplateStatus(`Saved “${saved.name}”.`);
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Unable to save the template.");
+      setError(userFacingMessage(caught, "Unable to save the template."));
     }
   }
 
@@ -948,10 +1467,8 @@ export function ResearchCaptcha() {
       const response = await fetch(`/api/templates/${encodeURIComponent(id)}`);
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.error ?? "Unable to load the template.");
-      const template = payload.template as {
-        name: string;
-        config: StudyTemplateConfig;
-      };
+      // Only the question configuration: the workflow choices and allowed users stay as they are.
+      const template = payload.template as { name: string; config: StudyTemplateConfig };
       const matchedModel = applyConfig(template.config, models);
       setTemplateStatus(
         matchedModel
@@ -959,12 +1476,209 @@ export function ResearchCaptcha() {
           : `Loaded “${template.name}”. Its model is not in the current catalog, so the model selection was left unchanged.`,
       );
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Unable to load the template.");
+      setError(userFacingMessage(caught, "Unable to load the template."));
     }
   }
 
+  function changeWorkflow(
+    nextPayer: ApiKeyPayer = apiKeyPayer,
+    nextUploader: MaterialUploader = materialUploader,
+  ) {
+    if (nextPayer === apiKeyPayer && nextUploader === materialUploader) return;
+    setApiKeyPayer(nextPayer);
+    setMaterialUploader(nextUploader);
+    // Takers may not have institution keys, so a taker-paid test always uses OpenRouter.
+    if (nextPayer === "taker" && institution) {
+      setEndpoint("openrouter");
+      setTemplateStatus(
+        `Test takers pay with their own OpenRouter keys, so this test now uses OpenRouter instead of ${endpointLabel}.`,
+      );
+    }
+  }
+
+  async function updateInvitationSharing(
+    id: string,
+    enabled: boolean,
+    copy = true,
+  ): Promise<CreatedNotice | null> {
+    const response = await fetch(
+      `/api/templates/${encodeURIComponent(id)}/invite-share`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled }),
+      },
+    );
+    const payload = (await response.json()) as {
+      error?: string;
+      invitationShareToken?: string | null;
+      participantPath?: string | null;
+    };
+    if (!response.ok) throw new Error(payload.error ?? "Unable to update sharing.");
+    setTemplates((current) =>
+      current.map((template) =>
+        template.id === id
+          ? { ...template, invitationShareToken: payload.invitationShareToken ?? null }
+          : template,
+      ),
+    );
+    if (payload.participantPath) {
+      const link = `${window.location.origin}${payload.participantPath}`;
+      // No message here: creating the invitation shows its own "Assessment created" notice.
+      return { link, copied: copy && (await tryCopyToClipboard(link)) };
+    }
+    setTemplateStatus("Invitation revoked.");
+    return null;
+  }
+
+  async function createInvitationTemplate(
+    event: FormEvent<HTMLFormElement>,
+    config: StudyTemplateConfig,
+  ) {
+    event.preventDefault();
+    if (!setName.trim()) return setError("Give the test set a name.");
+    if (!config.modelId) return setError("Choose a model.");
+    if (config.blocks.length === 0) return setError("Add at least one question family.");
+    setWorking(true);
+    setError("");
+    setTemplateStatus("");
+    setGenerationNotice(null);
+    setBatchNotice(null);
+    const form = new FormData(event.currentTarget);
+    const oversized = materialUploader === "creator" ? oversizedMaterial(form) : "";
+    if (oversized) {
+      setWorking(false);
+      return setPaperError(oversized);
+    }
+    try {
+      const response = await fetch("/api/templates", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: setName,
+          config,
+          apiKeyPayer,
+          materialUploader,
+          // Always a new invitation: a loaded question configuration is only its starting point.
+          allowlist: takerAllowlistText,
+        }),
+      });
+      const payload = (await response.json()) as {
+        error?: string;
+        template?: StudyTemplateSummary;
+      };
+      if (!response.ok || !payload.template) {
+        throw new Error(payload.error ?? "Unable to save the invitation.");
+      }
+      const saved = payload.template;
+      setTemplates((current) => [saved, ...current.filter((one) => one.id !== saved.id)]);
+      setSetName(saved.name);
+      if (materialUploader === "creator") {
+        const materialResponse = await fetch(
+          `/api/templates/${encodeURIComponent(saved.id)}/material`,
+          { method: "POST", body: form },
+        );
+        const materialPayload = await materialResponse.json();
+        if (!materialResponse.ok) {
+          throw new Error(materialPayload.error ?? "Unable to save the source material.");
+        }
+      }
+      setGenerationNotice(await updateInvitationSharing(saved.id, true));
+    } catch (caught) {
+      setError(
+        userFacingMessage(caught, "Unable to publish the invitation."),
+      );
+    } finally {
+      setWorking(false);
+    }
+  }
+
+  /** One invitation per manuscript, each named after the shared name and its manuscript. */
+  async function createInvitationBatch(
+    event: FormEvent<HTMLFormElement>,
+    config: StudyTemplateConfig,
+  ) {
+    event.preventDefault();
+    if (!setName.trim()) return setError("Give the test set a name.");
+    if (!config.modelId) return setError("Choose a model.");
+    if (config.blocks.length === 0) return setError("Add at least one question family.");
+    const form = new FormData(event.currentTarget);
+    let items: BatchManuscript[];
+    try {
+      items = readBatchManuscripts(form);
+    } catch (caught) {
+      setError("");
+      return setPaperError(userFacingMessage(caught, "Unable to read the batch."));
+    }
+    const names = batchTestNames(setName, items);
+    setPaperError("");
+    setWorking(true);
+    setError("");
+    setTemplateStatus("");
+    setGenerationNotice(null);
+    setBatchNotice(null);
+    const outcome: BatchNotice = { created: [], failed: [] };
+    for (const [index, item] of items.entries()) {
+      const name = names[index];
+      setGenerationStatus(`Publishing invitation ${index + 1} of ${items.length}…`);
+      let savedId = "";
+      try {
+        const response = await fetch("/api/templates", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name,
+            config,
+            apiKeyPayer,
+            materialUploader,
+            allowlist: takerAllowlistText,
+          }),
+        });
+        const payload = (await response.json()) as {
+          error?: string;
+          template?: StudyTemplateSummary;
+        };
+        if (!response.ok || !payload.template) {
+          throw new Error(payload.error ?? "Unable to save the invitation.");
+        }
+        const saved = payload.template;
+        savedId = saved.id;
+        setTemplates((current) => [saved, ...current.filter((one) => one.id !== saved.id)]);
+        const materialResponse = await fetch(
+          `/api/templates/${encodeURIComponent(saved.id)}/material`,
+          { method: "POST", body: formForManuscript(form, item) },
+        );
+        const materialPayload = await materialResponse.json();
+        if (!materialResponse.ok) {
+          throw new Error(materialPayload.error ?? "Unable to save the source material.");
+        }
+        const shared = await updateInvitationSharing(saved.id, true, false);
+        if (!shared) throw new Error("The invitation link was not returned.");
+        outcome.created.push({ name, link: shared.link });
+      } catch (caught) {
+        outcome.failed.push({
+          name,
+          message: userFacingMessage(caught, "Unable to publish the invitation."),
+        });
+        // An invitation without its manuscript cannot be taken; remove it so a retry can reuse
+        // the name. Best effort: a failure here leaves it in Tests You've Created to delete.
+        if (savedId) {
+          const removed = await fetch(`/api/templates/${encodeURIComponent(savedId)}`, {
+            method: "DELETE",
+          }).catch(() => null);
+          if (removed?.ok) {
+            setTemplates((current) => current.filter((one) => one.id !== savedId));
+          }
+        }
+      }
+    }
+    setBatchNotice(outcome);
+    setWorking(false);
+    setGenerationStatus("");
+  }
+
   async function deleteTemplate() {
-    const target = templates.find((one) => one.id === templateId);
+    const target = questionTemplates.find((one) => one.id === templateId);
     if (!target) return;
     if (!window.confirm(`Delete the template “${target.name}”? This cannot be undone.`)) {
       return;
@@ -979,9 +1693,33 @@ export function ResearchCaptcha() {
       setTemplates((current) => current.filter((one) => one.id !== target.id));
       setTemplateId("");
       setTemplateStatus(`Deleted “${target.name}”. Your current setup is unchanged.`);
+      await refreshCatalog();
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Unable to delete the template.");
+      setError(userFacingMessage(caught, "Unable to delete the template."));
     }
+  }
+
+  function resetCustomTemplate() {
+    const model = selectedModel ?? preferredModel(models);
+    // Reset within the chosen kind of material: a codebase resets to the code families.
+    const defaults = standardDefaults(materialKind);
+    applyConfig(
+      {
+        ...createDefaultStudyTemplate(model?.id ?? ""),
+        endpoint,
+        materialKind,
+        blocks: defaults.blocks,
+        gradingInstructions: defaults.gradingInstructions,
+      },
+      models,
+    );
+    setTemplateId("");
+    setError("");
+    setTemplateStatus(
+      materialKind === "code"
+        ? "Reset to the standard ten-question codebase template. Your selected model was retained."
+        : "Reset to the standard eight-question template. Your selected model was retained.",
+    );
   }
 
   function clearBlocks() {
@@ -989,12 +1727,30 @@ export function ResearchCaptcha() {
     const plural = blocks.length === 1 ? "card" : "cards";
     if (
       !window.confirm(
-        `Remove all ${blocks.length} question type ${plural}?\n\nTheir prompts, counts, limits and warm-up flags are lost, and the autosaved draft updates immediately. Reload a saved study set template to get a configuration back.\n\nThis cannot be undone.`,
+        `Remove all ${blocks.length} question family ${plural}?\n\nTheir prompts, counts, limits and warm-up flags are lost, and the autosaved draft updates immediately. Reload a saved question configuration template to get a configuration back.\n\nThis cannot be undone.`,
       )
     ) {
       return;
     }
     setBlocks([]);
+  }
+
+  // Every card folded: the shared control then offers to open them all again.
+  const allBlocksCollapsed =
+    blocks.length > 0 && blocks.every((block) => collapsedBlocks.has(block.id));
+
+  function toggleAllBlocksCollapsed() {
+    setCollapsedBlocks(
+      allBlocksCollapsed ? new Set() : new Set(blocks.map((block) => block.id)),
+    );
+  }
+
+  function toggleBlockCollapsed(id: string) {
+    setCollapsedBlocks((current) => {
+      const next = new Set(current);
+      if (!next.delete(id)) next.add(id);
+      return next;
+    });
   }
 
   function updateBlock(id: string, patch: Partial<QuestionBlockConfig>) {
@@ -1005,38 +1761,263 @@ export function ResearchCaptcha() {
     );
   }
 
-  async function generateSet(event: FormEvent<HTMLFormElement>) {
+  /**
+   * Reports a failure as a notification. Key problems are kept apart (`keyError`) so that saving or
+   * connecting a new key clears them.
+   */
+  function reportError(caught: unknown, fallback: string) {
+    const message = userFacingMessage(caught, fallback);
+    if (isOpenRouterError(caught) && apiKeyPayer === "creator") setKeyError(message);
+    else setError(message);
+  }
+
+  /** The generation settings every question set request carries, beside its manuscript. */
+  function setGenerationFields(form: FormData, config: StudyTemplateConfig, name: string) {
+    form.set("modelId", config.modelId);
+    form.set("endpoint", endpointOf(config));
+    form.set("pdfEngine", config.pdfEngine);
+    form.set("materialKind", materialKindOf(config));
+    form.set("blocks", JSON.stringify(config.blocks));
+    form.set("randomize", "false");
+    form.set(
+      "overallTimeLimitSeconds",
+      config.overallTimeLimitSeconds === null
+        ? ""
+        : String(config.overallTimeLimitSeconds),
+    );
+    form.set("name", name);
+    form.set("takerAllowlist", takerAllowlistText);
+    form.set("gradingInstructions", config.gradingInstructions ?? "");
+    form.set("apiKeyPayer", apiKeyPayer);
+    form.set("materialUploader", materialUploader);
+    if (templateId) form.set("sourceTemplateId", templateId);
+  }
+
+  /**
+   * One question set per manuscript, generated one after another: the server runs at most one
+   * generation per account at a time, so each manuscript is sent once the previous one is done.
+   */
+  async function generateBatch(
+    event: FormEvent<HTMLFormElement>,
+    config: StudyTemplateConfig,
+  ) {
     event.preventDefault();
-    if (!selectedModel) return setError("Choose an OpenRouter model.");
-    if (blocks.length === 0) return setError("Add at least one question type.");
+    if (!config.modelId) return setError("No compatible model is available.");
+    if (config.blocks.length === 0) return setError("Add at least one question family.");
     const form = new FormData(event.currentTarget);
-    // Checked before the upload starts, not after: the server can only refuse an oversized PDF
-    // once it has arrived, and over a tunnel that is minutes of waiting for a no.
-    const paper = form.get("paper");
-    if (paper instanceof File && paper.size > MAX_PDF_BYTES) {
+    let items: BatchManuscript[];
+    try {
+      items = readBatchManuscripts(form);
+    } catch (caught) {
       setError("");
-      return setPaperError(pdfTooLargeMessage(paper.size));
+      return setPaperError(userFacingMessage(caught, "Unable to read the batch."));
+    }
+    const names = batchTestNames(setName, items);
+    setPaperError("");
+    setWorking(true);
+    setGenerationNotice(null);
+    setBatchNotice(null);
+    setFailedGenerationJobId("");
+    setError("");
+    setKeyError("");
+    const outcome: BatchNotice = { created: [], failed: [] };
+    try {
+      for (const [index, item] of items.entries()) {
+        const name = names[index];
+        const failed = outcome.failed.length;
+        const prefix = `Test ${index + 1} of ${items.length}${failed ? ` (${failed} failed)` : ""}`;
+        setGenerationStatus(
+          item.kind === "link"
+            ? `${prefix}: fetching the linked PDF…`
+            : item.kind === "repo"
+              ? `${prefix}: downloading the repository…`
+              : `${prefix}: uploading…`,
+        );
+        const itemForm = formForManuscript(form, item);
+        // Without a shared name, each test is named after its PDF by the server, as for one.
+        setGenerationFields(itemForm, config, setName.trim() ? name : "");
+        try {
+          const response = await fetch("/api/question-sets", { method: "POST", body: itemForm });
+          const payload = await response.json();
+          if (!response.ok) throw errorFromPayload(payload, "Unable to generate questions.");
+          const jobId = String(payload.jobId ?? "");
+          if (!jobId) throw new Error("The generation job was not created.");
+          let questionSetId = "";
+          while (!questionSetId) {
+            await new Promise((resolve) => window.setTimeout(resolve, 1_000));
+            const jobResponse = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`);
+            const jobPayload = await jobResponse.json();
+            if (!jobResponse.ok) throw errorFromPayload(jobPayload, "Unable to check generation.");
+            const job = jobPayload.job as {
+              status: string;
+              progressCurrent: number;
+              progressTotal: number;
+              error?: string;
+              errorSource?: string;
+              result?: { questionSetId?: string };
+            };
+            setGenerationStatus(
+              job.status === "running"
+                ? `${prefix}: generating block ${Math.min(job.progressCurrent + 1, job.progressTotal)} of ${job.progressTotal}…`
+                : `${prefix}: waiting for a generation worker…`,
+            );
+            if (job.status === "failed") throw errorFromPayload(job, "Question generation failed.");
+            if (job.status === "completed") {
+              questionSetId = String(job.result?.questionSetId ?? "");
+              if (!questionSetId) throw new Error("Generation completed without a question set.");
+            }
+          }
+          outcome.created.push({ name, link: await activateQuestionSetLink(questionSetId) });
+        } catch (caught) {
+          outcome.failed.push({
+            name,
+            message: userFacingMessage(caught, "Question generation failed."),
+          });
+          // A key problem fails every manuscript the same way, so stop rather than repeat it,
+          // and list the manuscripts never sent so the tally still covers the whole batch.
+          if (isOpenRouterError(caught)) {
+            for (const skipped of names.slice(index + 1)) {
+              outcome.failed.push({
+                name: skipped,
+                message: "Not sent: the batch stopped after an OpenRouter error (see API Access).",
+              });
+            }
+            throw caught;
+          }
+        }
+      }
+    } catch (caught) {
+      reportError(caught, "Question generation failed.");
+    } finally {
+      await refreshCatalog().catch(() => undefined);
+      if (outcome.created.length || outcome.failed.length) setBatchNotice(outcome);
+      setWorking(false);
+      setGenerationStatus("");
+    }
+  }
+
+  async function generateSet(
+    event: FormEvent<HTMLFormElement>,
+    config: StudyTemplateConfig,
+  ) {
+    event.preventDefault();
+    if (!config.modelId) return setError("No compatible model is available.");
+    if (config.blocks.length === 0) return setError("Add at least one question family.");
+    const form = new FormData(event.currentTarget);
+    const oversized = oversizedMaterial(form);
+    if (oversized) {
+      setError("");
+      return setPaperError(oversized);
     }
     setPaperError("");
     setWorking(true);
-    setError("");
-    form.set("modelId", selectedModel.id);
-    form.set("pdfEngine", pdfEngine);
-    form.set("blocks", JSON.stringify(blocks));
-    form.set("randomize", String(randomize));
-    form.set("countdownHidden", String(countdownHidden));
-    form.set(
-      "overallTimeLimitSeconds",
-      overallLimitMinutes ? String(Number(overallLimitMinutes) * 60) : "",
+    // A linked PDF is downloaded by the server before the job is queued, which can take a moment.
+    setGenerationStatus(
+      form.get("paperUrl")
+        ? "Fetching the linked PDF…"
+        : form.get("repoUrl")
+          ? "Downloading the repository…"
+          : form.get("codebase")
+          ? "Unpacking the codebase…"
+          : "Queued for generation…",
     );
-    form.set("name", setName);
+    setGenerationNotice(null);
+    setBatchNotice(null);
+    setError("");
+    setKeyError("");
+    setGenerationFields(form, config, setName);
+    let jobId = "";
     try {
       const response = await fetch("/api/question-sets", { method: "POST", body: form });
       const payload = await response.json();
-      if (!response.ok) throw new Error(payload.error ?? "Unable to generate questions.");
-      await showSummary(payload.attemptId as string);
+      if (!response.ok) throw errorFromPayload(payload, "Unable to generate questions.");
+      jobId = String(payload.jobId ?? "");
+      if (!jobId) throw new Error("The generation job was not created.");
+      let generatedQuestionSetId = "";
+      while (!generatedQuestionSetId) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1_000));
+        const jobResponse = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`);
+        const jobPayload = await jobResponse.json();
+        if (!jobResponse.ok) throw errorFromPayload(jobPayload, "Unable to check generation.");
+        const job = jobPayload.job as {
+          status: string;
+          progressCurrent: number;
+          progressTotal: number;
+          error?: string;
+          errorSource?: string;
+          result?: { questionSetId?: string };
+        };
+        setGenerationStatus(
+          job.status === "running"
+            ? `Generating block ${Math.min(job.progressCurrent + 1, job.progressTotal)} of ${job.progressTotal}…`
+            : "Waiting for a generation worker…",
+        );
+        if (job.status === "failed") throw errorFromPayload(job, "Question generation failed.");
+        if (job.status === "completed") {
+          generatedQuestionSetId = String(job.result?.questionSetId ?? "");
+          if (!generatedQuestionSetId) {
+            throw new Error("Generation completed without a question set.");
+          }
+        }
+      }
+      const created = await activateAndCopyQuestionSetLink(generatedQuestionSetId);
+      await refreshCatalog();
+      setFailedGenerationJobId("");
+      setGenerationNotice(created);
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Question generation failed.");
+      if (jobId) setFailedGenerationJobId(jobId);
+      reportError(caught, "Question generation failed.");
+    } finally {
+      setWorking(false);
+      setGenerationStatus("");
+    }
+  }
+
+  async function retryGeneration() {
+    if (!failedGenerationJobId) return;
+    setWorking(true);
+    setError("");
+    setKeyError("");
+    setGenerationNotice(null);
+    try {
+      const response = await fetch(
+        `/api/jobs/${encodeURIComponent(failedGenerationJobId)}/retry`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        },
+      );
+      const payload = await response.json();
+      if (!response.ok) throw errorFromPayload(payload, "Unable to retry generation.");
+      let generatedQuestionSetId = "";
+      while (!generatedQuestionSetId) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1_000));
+        const jobResponse = await fetch(
+          `/api/jobs/${encodeURIComponent(failedGenerationJobId)}`,
+        );
+        const jobPayload = await jobResponse.json();
+        if (!jobResponse.ok) throw errorFromPayload(jobPayload, "Unable to check generation.");
+        const job = jobPayload.job as {
+          status: string;
+          error?: string;
+          errorSource?: string;
+          result?: { questionSetId?: string };
+        };
+        if (job.status === "failed") throw errorFromPayload(job, "Question generation failed.");
+        if (job.status === "completed") {
+          generatedQuestionSetId = String(job.result?.questionSetId ?? "");
+          if (!generatedQuestionSetId) {
+            throw new Error("Generation completed without a question set.");
+          }
+        }
+      }
+      const created = await activateAndCopyQuestionSetLink(generatedQuestionSetId);
+      await refreshCatalog();
+      setGenerationNotice(created);
+      setFailedGenerationJobId("");
+    } catch (caught) {
+      reportError(caught, "Unable to retry generation.");
     } finally {
       setWorking(false);
     }
@@ -1052,37 +2033,35 @@ export function ResearchCaptcha() {
       const response = await fetch(`/api/question-sets/${encodeURIComponent(id)}/attempts`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ randomize, countdownHidden }),
+        body: JSON.stringify({}),
       });
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.error ?? "Unable to load question set.");
       await showSummary(payload.attemptId as string);
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Unable to load question set.");
+      setError(userFacingMessage(caught, "Unable to load question set."));
     } finally {
       setWorking(false);
     }
   }
 
-  if (sessionResults) {
+  if (result) {
     return (
-      <SessionResults
-        blocks={sessionResults.blocks}
-        participantId={sessionResults.participantId}
-        onDone={exitToDashboard}
+      <ResultView
+        result={result}
+        allowAttemptExport={canAdministerTests}
+        submittedFeedback={
+          outline?.attemptId === result.attemptId ? outline.examineeFeedback : null
+        }
+        pdfLabel={outline?.attemptId === result.attemptId ? outline.setLabel : undefined}
+        onBack={exitToDashboard}
       />
     );
   }
-  if (result) return <ResultView result={result} />;
   if (intro) {
     return (
       <AttemptIntroPage
         intro={intro}
-        blockProgress={
-          chain.current
-            ? { index: chain.current.done.length + 1, total: chain.current.total }
-            : undefined
-        }
         onStart={() => startFromIntro(intro.attemptId)}
       />
     );
@@ -1090,30 +2069,47 @@ export function ResearchCaptcha() {
   if (attempt) {
     return (
       <QuizWorkspace
-        // Keyed by attempt: a chained run swaps in the next block, and the question, timer
-        // and answer state all initialise from props, so it has to remount.
         key={attempt.attemptId}
         initialAttempt={attempt}
-        onFinish={chain.current ? (graded) => void advanceChain(graded) : undefined}
+        allowAttemptExport={canAdministerTests}
+        onBack={exitToDashboard}
       />
     );
   }
   if (setOverview) {
     return (
       <SetOverview
+        key={setOverview.id}
         overview={setOverview}
-        onSaved={({ name, overallTimeLimitSeconds }) => {
+        onQuestionsSaved={(updated) => {
+          setSetOverview((current) => current?.id === updated.id
+            ? { ...current, name: updated.name, label: updated.label, items: updated.items, questionRevision: updated.questionRevision }
+            : current);
+          setCreatedTests((current) => current.map((test) =>
+            test.id === updated.id ? { ...test, name: updated.label } : test,
+          ));
+          void refreshCatalog();
+        }}
+        onImported={onAttemptImported}
+        onSaved={({ overallTimeLimitSeconds, takerAllowlist }) => {
           // Keep the open page and the list behind it in step without a refetch of either.
           setSetOverview((current) =>
             current
-              ? { ...current, name, label: name || current.paperName, overallTimeLimitSeconds }
+              ? {
+                  ...current,
+                  overallTimeLimitSeconds,
+                  takerAllowlist,
+                }
               : current,
           );
-          setSavedSets((current) =>
-            current.map((entry) =>
-              entry.id === setOverview.id
-                ? { ...entry, name, label: name || entry.paperName }
-                : entry,
+          setCreatedTests((current) =>
+            current.map((test) =>
+              test.id === setOverview.id
+                ? {
+                    ...test,
+                    takerAllowlist,
+                  }
+                : test,
             ),
           );
         }}
@@ -1136,13 +2132,194 @@ export function ResearchCaptcha() {
     );
   }
 
+
+  // Every page-wide message, as notifications floating at the bottom of the window. Problems tied
+  // to one control (a file that is too large, a rejected key) stay beside that control.
+  const toasts: ToastItem[] = [];
+  if (templateStatus) {
+    toasts.push({
+      id: `status:${templateStatus}`,
+      tone: "success",
+      content: <p>{templateStatus}</p>,
+      onClose: () => setTemplateStatus(""),
+    });
+  }
+  if (generationNotice) {
+    toasts.push({
+      id: `created:${generationNotice.link}`,
+      tone: "success",
+      // The new test's link: kept until dismissed, so it is not gone before it is copied.
+      persistent: true,
+      content: (
+        <p>
+          {generationNotice.copied ? (
+            <>
+              Assessment created. A reusable assessment link has been copied to your
+              clipboard.
+            </>
+          ) : (
+            <>
+              Assessment created. Its reusable assessment link is ready:{" "}
+              <span className="notice-link">{generationNotice.link}</span>{" "}
+              <button
+                className="inline-link"
+                type="button"
+                onClick={async () => {
+                  // This click is the user activation the automatic copy lacked.
+                  const copied = await tryCopyToClipboard(generationNotice.link);
+                  setGenerationNotice({ ...generationNotice, copied, copyBlocked: !copied });
+                }}
+              >
+                Copy link
+              </button>
+              .
+              {generationNotice.copyBlocked && (
+                <>
+                  {" "}
+                  Your browser did not allow copying to the clipboard, so select the link
+                  and copy it yourself.
+                </>
+              )}
+            </>
+          )}{" "}
+          <button
+            className="inline-link"
+            type="button"
+            onClick={() => {
+              setMode("resume");
+              // The tabs are at the top; the notice is at the foot of a long form.
+              window.scrollTo({ top: 0, behavior: "smooth" });
+            }}
+          >
+            See Tests You&apos;ve Created
+          </button>
+        </p>
+      ),
+      onClose: () => setGenerationNotice(null),
+    });
+  }
+  if (batchNotice) {
+    toasts.push({
+      id: `batch:${batchNotice.created.map((entry) => entry.link).join(",")}:${batchNotice.failed.length}`,
+      tone: batchNotice.created.length === 0 ? "error" : "success",
+      persistent: true,
+      content: (
+        <div className="batch-notice">
+          <p>
+            {batchNotice.created.length} of{" "}
+            {batchNotice.created.length + batchNotice.failed.length}{" "}
+            {apiKeyPayer === "creator" && materialUploader === "creator" && !requireSeb
+              ? "assessments"
+              : "invitations"}{" "}
+            created.{" "}
+            {batchNotice.created.length > 0 && (
+              <button
+                className="inline-link"
+                type="button"
+                onClick={async () => {
+                  // Tab-separated, so the list pastes into a spreadsheet as two columns.
+                  const copied = await tryCopyToClipboard(
+                    batchNotice.created
+                      .map((entry) => `${entry.name}\t${entry.link}`)
+                      .join("\n"),
+                  );
+                  setBatchNotice({ ...batchNotice, copied });
+                }}
+              >
+                {batchNotice.copied ? "Links copied" : "Copy all links"}
+              </button>
+            )}
+            {batchNotice.copied === false && (
+              <>
+                {" "}
+                Your browser did not allow copying to the clipboard, so select the links
+                and copy them yourself.
+              </>
+            )}{" "}
+            <button
+              className="inline-link"
+              type="button"
+              onClick={() => {
+                setMode("resume");
+                window.scrollTo({ top: 0, behavior: "smooth" });
+              }}
+            >
+              See Tests You&apos;ve Created
+            </button>
+          </p>
+          {batchNotice.created.length > 0 && (
+            <ul className="batch-list">
+              {batchNotice.created.map((entry) => (
+                <li key={entry.link}>
+                  <strong>{entry.name}</strong>{" "}
+                  <span className="notice-link">{entry.link}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+          {batchNotice.failed.length > 0 && (
+            <>
+              <p className="batch-failed-heading">Not created:</p>
+              <ul className="batch-list">
+                {batchNotice.failed.map((entry, index) => (
+                  <li key={`${entry.name}-${index}`}>
+                    <strong>{entry.name}</strong>: {entry.message}
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+        </div>
+      ),
+      onClose: () => setBatchNotice(null),
+    });
+  }
+  for (const notice of panelNotices) {
+    toasts.push({
+      id: `panel:${notice.id}`,
+      tone: notice.tone,
+      content: <p>{notice.message}</p>,
+      onClose: () => setPanelNotices((current) => current.filter((entry) => entry.id !== notice.id)),
+    });
+  }
+  if (keyError) {
+    toasts.push({ id: `key:${keyError}`, tone: "error", content: <p>{keyError}</p>, onClose: () => setKeyError("") });
+  }
+  if (shareError) {
+    toasts.push({
+      id: `share:${shareError}`,
+      tone: "error",
+      content: <p>{shareError}</p>,
+      onClose: () => setShareError(""),
+    });
+  }
+  if (error) {
+    toasts.push({ id: `error:${error}`, tone: "error", content: <p>{error}</p>, onClose: () => setError("") });
+  }
   return (
-    <main className="app-shell">
+    <main className="app-shell dashboard-shell">
       <div className="brand">
-        <span className="brand-mark">R</span>
-        ResearchCAPTCHA
+        <span className="brand-mark">G</span>
+        greCAPTCHA
+        <span className="account-name">Signed in as {username}</span>
+        {/* The landing page, at an address that stays reachable while signed in. */}
         <button
-          className="sign-out"
+          className="sign-out account-action"
+          type="button"
+          aria-expanded={!getStartedHidden}
+          aria-controls="get-started-guide"
+          onClick={() => changeGetStartedHidden(!getStartedHidden)}
+        >
+          {getStartedHidden ? "Show guide" : "Hide guide"}
+        </button>
+        <Link className="sign-out account-action account-link" href="/about">
+          About
+        </Link>
+        <Link className="sign-out account-action account-link" href="/account/settings">
+          Settings
+        </Link>
+        <button
+          className="sign-out account-action"
           type="button"
           onClick={async () => {
             await fetch("/api/session", { method: "DELETE" });
@@ -1152,54 +2329,169 @@ export function ResearchCaptcha() {
           Sign out
         </button>
       </div>
-      <section>
-        <p className="eyebrow">Authorship understanding assessment</p>
-        <h1>Researcher Dashboard</h1>
-        <p className="lede">
-          Generate a reusable mixed-format question set, start a fresh attempt from one you
-          have already built, or reopen an assessment already under way.
-        </p>
-      </section>
+      {!getStartedHidden && (
+        <>
+          <section
+            className="card get-started"
+            id="get-started-guide"
+            aria-labelledby="get-started-title"
+          >
+            <h2 id="get-started-title">Get started</h2>
+            <ol className="get-started-steps">
+              <li>
+                <strong>Create.</strong> Generate an assessment in the{" "}
+                <em>New question set</em> tab.
+              </li>
+              <li>
+                <strong>Share.</strong> Open <em>Tests You&apos;ve Created</em> to copy a link for
+                test takers.
+              </li>
+              <li>
+                <strong>Review.</strong> Open <em>Tests You&apos;ve Created</em> to see attempts
+                completed on your exams.
+              </li>
+            </ol>
+            <p className="get-started-taken">
+              <strong>Taking an exam?</strong> The <em>Tests You&apos;ve Taken</em> tab shows assessments
+              you have taken. Return there to continue an assessment, check whether it has been graded,
+              or review your grades and feedback once they are available.
+            </p>
+          </section>
+          <hr className="dashboard-divider" />
+        </>
+      )}
 
-      <div className="mode-tabs" role="tablist" aria-label="Assessment setup mode">
-        <button
-          type="button"
-          className={mode === "generate" ? "active" : ""}
-          onClick={() => setMode("generate")}
-        >
-          New set
-        </button>
-        <button
-          type="button"
-          className={mode === "load" ? "active" : ""}
-          onClick={() => setMode("load")}
-        >
-          Saved sets
-        </button>
-        <button
-          type="button"
-          className={mode === "resume" ? "active" : ""}
-          onClick={() => setMode("resume")}
-        >
-          Attempts
-        </button>
-        <button
-          type="button"
-          className={mode === "experiments" ? "active" : ""}
-          onClick={() => setMode("experiments")}
-        >
-          Experiments
-        </button>
+      <div className="dashboard-main">
+      <div className="dashboard-navigation">
+        <div className="mode-tabs" role="tablist" aria-label="Dashboard section">
+          <button
+            type="button"
+            className={mode === "default" || mode === "custom" ? "active" : ""}
+            onClick={() => setMode(newSetView)}
+          >
+            New question set
+          </button>
+          <button
+            type="button"
+            className={mode === "resume" ? "active" : ""}
+            onClick={() => setMode("resume")}
+          >
+            Tests You&apos;ve Created
+          </button>
+          <button
+            type="button"
+            className={mode === "mine" ? "active" : ""}
+            onClick={() => setMode("mine")}
+          >
+            Tests You&apos;ve Taken
+          </button>
+        </div>
       </div>
+      {!canAdministerTests && mode !== "mine" ? (
+        <section className="card form-card">
+          <h2>{mfaEnrolled ? "Verify your sign-in to continue" : "Set up passkeys or MFA"}</h2>
+          <p className="lede">Multifactor authentication is required to create and manage tests, including private PDFs, answers, and grades. You can still access Tests You&apos;ve Taken.</p>
+          <div className="flex flex-wrap gap-2">
+            {!mfaEnrolled && <Link className="primary button-link" href="/account/mfa#passkey">Set up a passkey</Link>}
+            <Link className="primary button-link" href={mfaEnrolled ? "/login?next=%2F" : "/account/mfa#authenticator"}>
+              {mfaEnrolled ? "Sign in with MFA" : "Set up authenticator"}
+            </Link>
+          </div>
+        </section>
+      ) : <>
+      {(mode === "default" || mode === "custom") && (
+        <section
+          className={`dashboard-workflow workflow-${
+            workflowFor(apiKeyPayer, materialUploader).key
+          }`}
+          aria-labelledby="workflow-heading"
+        >
+          <div className="workflow-summary">
+            <span className="field-label" id="workflow-heading">Workflow choices</span>
+            <WorkflowTag apiKeyPayer={apiKeyPayer} materialUploader={materialUploader} />
+            <p className="hint">{workflowFor(apiKeyPayer, materialUploader).description}</p>
+          </div>
+          <div className="workflow-choice">
+            <span className="field-label">Who pays for model use?</span>
+            <div className="workflow-toggle" role="radiogroup" aria-label="Who pays for model use">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={apiKeyPayer === "creator"}
+                className={apiKeyPayer === "creator" ? "active" : ""}
+                onClick={() => changeWorkflow("creator", materialUploader)}
+              >
+                Test creator
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={apiKeyPayer === "taker"}
+                className={apiKeyPayer === "taker" ? "active" : ""}
+                onClick={() => changeWorkflow("taker", materialUploader)}
+              >
+                Test taker
+              </button>
+            </div>
+          </div>
+          <div className="workflow-choice">
+            <span className="field-label">Who uploads source material?</span>
+            <div className="workflow-toggle" role="radiogroup" aria-label="Material uploader">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={materialUploader === "creator"}
+                className={materialUploader === "creator" ? "active" : ""}
+                onClick={() => changeWorkflow(apiKeyPayer, "creator")}
+              >
+                Test creator
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={materialUploader === "taker"}
+                className={materialUploader === "taker" ? "active" : ""}
+                onClick={() => changeWorkflow(apiKeyPayer, "taker")}
+              >
+                Test taker
+              </button>
+            </div>
+          </div>
+        </section>
+      )}
+      {(mode === "default" || mode === "custom") && (
+        <div className="sub-tabs" role="tablist" aria-label="New question set">
+          {(
+            [
+              ["default", "Basic"],
+              ["custom", "Advanced"],
+            ] as const
+          ).map(([view, label]) => (
+            <button
+              key={view}
+              type="button"
+              role="tab"
+              aria-selected={mode === view}
+              className={mode === view ? "active" : ""}
+              onClick={() => {
+                setNewSetView(view);
+                setMode(view);
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
 
-      {mode === "generate" && (
+      {mode === "custom" && (
         <section className="card template-card">
           <div className="template-heading">
             <div>
-              <span className="field-label">Study set template</span>
+              <span className="field-label">Question configuration template</span>
               <p className="hint">
-                Everything below except the PDF and the contribution statement. Your current
-                setup is saved automatically and restored on the next visit.
+                Saves the model, PDF text extractor, time limit, and question families below, for
+                either workflow. Your current setup also autosaves between visits.
               </p>
             </div>
           </div>
@@ -1213,9 +2505,9 @@ export function ResearchCaptcha() {
                 onChange={(event) => loadTemplate(event.target.value)}
               >
                 <option value="">
-                  {templates.length ? "Select a template to load…" : "No saved templates"}
+                  {questionTemplates.length ? "Select a template to load…" : "No saved templates"}
                 </option>
-                {templates.map((template) => (
+                {questionTemplates.map((template) => (
                   <option key={template.id} value={template.id}>
                     {template.name}
                   </option>
@@ -1225,7 +2517,7 @@ export function ResearchCaptcha() {
             <div className="field">
               <label htmlFor="templateName">
                 Save current setup as
-                <FieldHint text="Saving under a name that already exists replaces that template." />
+                <FieldHint text="Test and template names must be unique within your account." />
               </label>
               <input
                 className="control"
@@ -1237,6 +2529,13 @@ export function ResearchCaptcha() {
               />
             </div>
             <div className="template-buttons">
+              <button
+                className="secondary"
+                type="button"
+                onClick={resetCustomTemplate}
+              >
+                Reset to default template
+              </button>
               <button
                 className="secondary"
                 type="button"
@@ -1255,651 +2554,634 @@ export function ResearchCaptcha() {
               </button>
             </div>
           </div>
-          {templateStatus && <p className="template-status">{templateStatus}</p>}
+          <TemplateTransfer
+            selectedTemplateId={templateId}
+            onImported={(saved) => {
+              setTemplates((current) => [saved, ...current.filter((template) => template.id !== saved.id)]);
+              setTemplateStatus(`Imported “${saved.name}”.`);
+            }}
+          />
         </section>
       )}
 
-      {mode === "experiments" ? (
+      {mode === "resume" || mode === "mine" ? (
         <section className="card form-card">
-          <div className="section-heading">
-            <div>
-              <span className="field-label">New experiment</span>
-              <p className="hint">
-                Pairs one participant&apos;s own paper with an unfamiliar paper we chose for
-                them, as two attempts on one participant ID. Block order is counterbalanced
-                automatically, so both orderings stay evenly covered across participants.
-              </p>
-            </div>
-          </div>
-
-          {allocation && (
-            <p className="allocation-notice">
-              {allocation.nextForeignStratum ? (
-                <>
-                  Next unfamiliar paper should be{" "}
-                  <strong>
-                    {FOREIGN_STRATUM_LABELS[allocation.nextForeignStratum].toLowerCase()}
-                  </strong>{" "}
-                  — pick that paper&apos;s question set below.
-                </>
-              ) : (
-                <>
-                  Both field strata are level, so the next one is assigned at random. Either
-                  an in-field or an out-of-field unfamiliar paper is fine.
-                </>
-              )}{" "}
-              <span className="allocation-counts">
-                {allocation.counts.total}{" "}
-                {allocation.counts.total === 1 ? "experiment" : "experiments"} so far ·{" "}
-                {allocation.counts.inField} in-field / {allocation.counts.outOfField}{" "}
-                out-of-field · {allocation.counts.ownFirst} own-first /{" "}
-                {allocation.counts.foreignFirst} foreign-first
-              </span>
-            </p>
-          )}
-
-          <div className="form-grid">
+          <div className="catalog-search-row">
             <div className="field">
-              <label htmlFor="ownSet">
-                Own paper
-                <FieldHint text="The question set built from the manuscript this participant uploaded to us." />
+              <label htmlFor="catalogSearch">
+                {mode === "mine" ? "Search tests you’ve taken" : "Search tests you’ve created"}
               </label>
-              <select
-                className="control"
-                id="ownSet"
-                value={ownSetId}
-                onChange={(event) => setOwnSetId(event.target.value)}
-              >
-                <option value="">
-                  {savedSets.length ? "Select a question set…" : "No question sets yet"}
-                </option>
-                {savedSets.map((set) => (
-                  <option key={set.id} value={set.id}>
-                    {set.label} · {set.questionCount} questions
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="field">
-              <label htmlFor="foreignSet">
-                Unfamiliar paper
-                {stratumNote && <span className="label-note">{stratumNote}</span>}
-                <FieldHint text="The question set built from the unfamiliar paper we selected for this participant." />
-              </label>
-              <select
-                className="control"
-                id="foreignSet"
-                value={foreignSetId}
-                onChange={(event) => setForeignSetId(event.target.value)}
-              >
-                <option value="">
-                  {savedSets.length ? "Select a question set…" : "No question sets yet"}
-                </option>
-                {savedSets.map((set) => (
-                  <option key={set.id} value={set.id} disabled={set.id === ownSetId}>
-                    {set.label} · {set.questionCount} questions
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-
-          <div className="toggle-group">
-            <label className="toggle-row">
               <input
-                type="checkbox"
-                checked={randomize}
-                onChange={(event) => setRandomize(event.target.checked)}
+                className="control"
+                id="catalogSearch"
+                value={catalogSearch}
+                placeholder="Filter by set name, paper, username, or status"
+                onChange={(event) => setCatalogSearch(event.target.value)}
               />
-              Randomize question order within each block
-            </label>
-            <CountdownToggle hidden={countdownHidden} onChange={setCountdownHidden} />
-          </div>
-
-          {error && (
-            <p className="error" role="alert">
-              {error}
-            </p>
-          )}
-
-          <div className="experiment-create">
-            <span className="hint">
-              Both links are created disabled, so they can be sent out before the session. Either
-              paper may be left unset and assigned from the card once its bank exists.
-            </span>
-            <button
-              className="primary"
-              type="button"
-              disabled={working}
-              onClick={() => void createExperiment()}
-            >
-              {working ? "Creating…" : "Create experiment"}
-            </button>
-          </div>
-
-          <div className="field experiment-search">
-            <label htmlFor="experimentSearch">Search experiments</label>
-            <input
-              className="control"
-              id="experimentSearch"
-              value={experimentSearch}
-              placeholder="Filter by participant ID, paper, or stratum"
-              onChange={(event) => setExperimentSearch(event.target.value)}
-            />
-          </div>
-
-          <div className="catalog-list">
-            {visibleExperiments.length === 0 && (
-              <p className="hint catalog-empty">
-                {experiments.length
-                  ? "No experiment matches that search."
-                  : "No experiments have been created yet."}
-              </p>
-            )}
-            {visibleExperiments.map((entry) => (
-              <article className="experiment-card" key={entry.id}>
-                <div className="experiment-head">
-                  <ParticipantId id={entry.participantId} />
-                  <span className="pill">
-                    {FOREIGN_STRATUM_LABELS[entry.foreignStratum]} unfamiliar paper
-                  </span>
-                  <span className="catalog-meta">
-                    {entry.foreignFirst ? "unfamiliar paper first" : "own paper first"} ·{" "}
-                    {new Date(entry.createdAt).toLocaleString()}
-                  </span>
-                  <button
-                    className="secondary danger"
-                    type="button"
-                    onClick={() => void deleteExperimentRow(entry)}
-                  >
-                    Delete
-                  </button>
-                  <button
-                    className="secondary"
-                    type="button"
-                    disabled={!bothLinksEnabled(entry)}
-                    title={
-                      bothLinksEnabled(entry)
-                        ? "One link that runs both blocks in order"
-                        : "Enable both blocks' links first — a chained link cannot run into a disabled block"
-                    }
-                    onClick={() => void copySessionLink(entry)}
-                  >
-                    {copiedSessionId === entry.id ? "Link copied" : "Copy session link"}
-                  </button>
-                  <button
-                    className="primary"
-                    type="button"
-                    disabled={working || entry.attempts.length < 2}
-                    onClick={() => void runExperiment(entry)}
-                  >
-                    Run both blocks
-                  </button>
-                </div>
-                {experimentBlocks(entry).map(({ condition, position, row }) =>
-                  row ? (
-                  <div className="experiment-block" key={row.attemptId}>
-                    <div className="catalog-main">
-                      <div className="catalog-title-row">
-                        <span className="block-chip">Block {row.blockPosition}</span>
-                        <strong>{CONDITION_LABELS[row.condition]}</strong>
-                        <span
-                          className={`link-state ${row.linkEnabled ? "open" : "closed"}`}
-                        >
-                          {row.linkEnabled ? "Link enabled" : "Link disabled"}
-                        </span>
-                      </div>
-                      <span className="catalog-meta">
-                        {row.setLabel} · {row.answeredCount} of {row.totalQuestions} answered
-                        {row.status === "graded" &&
-                          ` · graded${row.score === null ? "" : ` at ${row.score}%`}`}
-                      </span>
-                    </div>
-                    <div className="catalog-actions">
-                      <button
-                        className="secondary"
-                        type="button"
-                        disabled={resettingId === row.attemptId}
-                        title="Clear this block's answers and run it again from the start. The link and the question order are kept."
-                        onClick={() =>
-                          void resetAttemptRow({
-                            id: row.attemptId,
-                            setLabel: row.setLabel,
-                            status: row.status,
-                            score: row.score,
-                            answeredCount: row.answeredCount,
-                            totalQuestions: row.totalQuestions,
-                          })
-                        }
-                      >
-                        {resettingId === row.attemptId ? "Resetting…" : "Reset"}
-                      </button>
-                      <button
-                        className={`secondary ${row.linkEnabled ? "danger" : ""}`}
-                        type="button"
-                        disabled={togglingLinkId === row.attemptId}
-                        onClick={() =>
-                          void toggleAttemptLink({
-                            id: row.attemptId,
-                            linkEnabled: row.linkEnabled,
-                          })
-                        }
-                      >
-                        {togglingLinkId === row.attemptId
-                          ? "Saving…"
-                          : row.linkEnabled
-                            ? "Disable link"
-                            : "Enable link"}
-                      </button>
-                      <button
-                        className="primary"
-                        type="button"
-                        disabled={working}
-                        onClick={() => void openAttempt(row.attemptId)}
-                      >
-                        {row.answeredCount && row.status !== "graded" ? "Resume" : "Open"}
-                      </button>
-                    </div>
-                  </div>
-                  ) : (
-                    // No paper yet: pick a bank and it becomes this block's attempt.
-                    <div className="experiment-block unassigned" key={`${entry.id}:${condition}`}>
-                      <div className="catalog-main">
-                        <div className="catalog-title-row">
-                          <span className="block-chip">Block {position}</span>
-                          <strong>{CONDITION_LABELS[condition]}</strong>
-                          <span className="pill unassigned-pill">No paper yet</span>
-                        </div>
-                        <span className="catalog-meta">
-                          Assign a question set to create this block. It inherits the
-                          experiment&apos;s own randomize and countdown settings, so both blocks run
-                          the same way.
-                        </span>
-                      </div>
-                      <div className="catalog-actions">
-                        <select
-                          className="control assign-select"
-                          value={assignChoice[`${entry.id}:${condition}`] ?? ""}
-                          onChange={(event) =>
-                            setAssignChoice((current) => ({
-                              ...current,
-                              [`${entry.id}:${condition}`]: event.target.value,
-                            }))
-                          }
-                        >
-                          <option value="">
-                            {savedSets.length ? "Select a question set…" : "No question sets yet"}
-                          </option>
-                          {savedSets.map((set) => (
-                            <option
-                              key={set.id}
-                              value={set.id}
-                              disabled={entry.attempts.some((a) => a.questionSetId === set.id)}
-                            >
-                              {set.label} · {set.questionCount} questions
-                            </option>
-                          ))}
-                        </select>
-                        <button
-                          className="primary"
-                          type="button"
-                          disabled={
-                            assigningKey === `${entry.id}:${condition}` ||
-                            !assignChoice[`${entry.id}:${condition}`]
-                          }
-                          onClick={() =>
-                            void assignPaper(
-                              entry,
-                              condition,
-                              assignChoice[`${entry.id}:${condition}`],
-                            )
-                          }
-                        >
-                          {assigningKey === `${entry.id}:${condition}` ? "Assigning…" : "Assign"}
-                        </button>
-                      </div>
-                    </div>
-                  ),
-                )}
-              </article>
-            ))}
-          </div>
-        </section>
-      ) : mode === "resume" || mode === "load" ? (
-        <section className="card form-card">
-          <div className="field">
-            <label htmlFor="catalogSearch">
-              {mode === "load" ? "Search saved sets" : "Search attempts"}
-            </label>
-            <input
-              className="control"
-              id="catalogSearch"
-              value={catalogSearch}
-              placeholder={
-                mode === "load"
-                  ? "Filter by set name, paper, or model"
-                  : "Filter by set name, paper, or status"
-              }
-              onChange={(event) => setCatalogSearch(event.target.value)}
-            />
+            </div>
+            <div className="field catalog-sort">
+              <label htmlFor="catalogSort">Sort by</label>
+              <select
+                className="control"
+                id="catalogSort"
+                // A choice only the other tab offers shows, and sorts, as newest first here.
+                value={
+                  CATALOG_SORTS[mode].some((option) => option.value === catalogSort)
+                    ? catalogSort
+                    : "newest"
+                }
+                onChange={(event) => setCatalogSort(event.target.value as CatalogSort)}
+              >
+                {CATALOG_SORTS[mode].map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
 
           <div className="catalog-toolbar">
             <span className="hint">
-              {mode === "load"
-                ? `${savedSets.length} saved ${savedSets.length === 1 ? "set" : "sets"}`
-                : `${attemptList.length} ${attemptList.length === 1 ? "attempt" : "attempts"} recorded`}
+              {mode === "mine"
+                  ? `${myAssessments.length} ${myAssessments.length === 1 ? "assessment" : "assessments"}`
+                  : `${createdTests.length} ${
+                      createdTests.length === 1 ? "test" : "tests"
+                    } · ${createdTests.reduce(
+                      (total, test) => total + test.attempts.length,
+                      0,
+                    )} attempts`}
             </span>
-            <button
-              className="secondary"
-              type="button"
-              disabled={attemptList.length === 0}
-              onClick={() => {
-                // Navigating triggers the download via Content-Disposition, so the CSV is
-                // never held in memory by the browser.
-                window.location.href = "/api/export/answers";
-              }}
-            >
-              Export all attempts as CSV
-            </button>
+            {mode === "resume" && (
+              <div className="catalog-toolbar-actions">
+                {visibleCreatedTests.length > 0 && (
+                  <label className="select-all-tests">
+                    <input
+                      type="checkbox"
+                      checked={visibleCreatedTests.every((test) => selectedTestIds.has(test.id))}
+                      onChange={(event) =>
+                        setSelectedTestIds(
+                          event.target.checked
+                            ? new Set([
+                                ...selectedTestIds,
+                                ...visibleCreatedTests.map((test) => test.id),
+                              ])
+                            : new Set(),
+                        )
+                      }
+                    />
+                    Select all
+                  </label>
+                )}
+                <button
+                  className="secondary"
+                  type="button"
+                  // Greyed out until a test is ticked, and while the ticked ones have no attempts.
+                  disabled={testsToActOn().every((test) => test.attempts.length === 0)}
+                  title={
+                    selectedTestIds.size
+                      ? "Every attempt on the selected tests, as one CSV file."
+                      : "Select one or more tests to export their attempts."
+                  }
+                  onClick={exportAttempts}
+                >
+                  Export selected as CSV
+                </button>
+                <button
+                  className="secondary"
+                  type="button"
+                  disabled={selectedTestIds.size === 0 || preparingPdfs}
+                  title={selectedTestIds.size ? undefined : "Select one or more tests to download."}
+                  onClick={() => void downloadSelectedPdfs()}
+                >
+                  {preparingPdfs ? "Preparing PDFs…" : "Download selected PDFs"}
+                </button>
+              </div>
+            )}
           </div>
 
-          {mode === "load" ? (
-            <>
-              <div className="toggle-group">
-                <label className="toggle-row">
-                  <input
-                    type="checkbox"
-                    checked={randomize}
-                    onChange={(event) => setRandomize(event.target.checked)}
-                  />
-                  Randomize question order for this attempt
-                </label>
-                <CountdownToggle hidden={countdownHidden} onChange={setCountdownHidden} />
-              </div>
-              {error && (
-                <p className="error" role="alert">
-                  {error}
+          {mode === "mine" ? (
+            <div className="catalog-list">
+              {visibleMyAssessments.length === 0 && (
+                <p className="hint catalog-empty">
+                  {myAssessments.length
+                    ? "No assessment matches that search."
+                    : "You have not claimed any shared assessments yet."}
                 </p>
               )}
-              <div className="catalog-list">
-                {visibleSets.length === 0 && (
-                  <p className="hint catalog-empty">
-                    {savedSets.length
-                      ? "No set matches that search."
-                      : "No question sets have been generated yet."}
-                  </p>
-                )}
-                {visibleSets.map((set) => (
-                  <article className="catalog-row" key={set.id}>
-                    <div className="catalog-main">
-                      <strong>{set.label}</strong>
-                      <span className="catalog-meta">
-                        {set.paperName} · {set.questionCount}{" "}
-                        {set.questionCount === 1 ? "question" : "questions"} ·{" "}
-                        {set.attemptCount}{" "}
-                        {set.attemptCount === 1 ? "attempt" : "attempts"}
-                        {set.experimentCount > 0 &&
-                          ` · ${set.experimentCount} ${
-                            set.experimentCount === 1 ? "experiment" : "experiments"
-                          }`}{" "}
-                        · {set.modelId}
-                      </span>
+              {visibleMyAssessments.map((entry) => (
+                <article className="catalog-row" key={entry.id}>
+                  <div className="catalog-main">
+                    <div className="catalog-title-row">
+                      <strong>{entry.setLabel}</strong>
+                      <MaterialTag kind={entry.materialKind} />
                     </div>
-                    <div className="catalog-actions">
-                      <button
-                        className="secondary"
-                        type="button"
-                        disabled={working}
-                        onClick={() => void showSetOverview(set.id)}
-                      >
-                        Overview
-                      </button>
-                      <button
-                        className="secondary danger"
-                        type="button"
-                        disabled={set.experimentCount > 0}
-                        title={
-                          set.experimentCount > 0
-                            ? "Used by an experiment. Delete the experiment first."
-                            : undefined
-                        }
-                        onClick={() => void deleteSet(set)}
-                      >
-                        Delete
-                      </button>
-                      <button
-                        className="primary"
-                        type="button"
-                        disabled={working}
-                        onClick={() => void startFromSet(set.id)}
-                      >
-                        Start attempt
-                      </button>
-                    </div>
-                  </article>
-                ))}
-              </div>
-            </>
+                    <span className="catalog-meta">
+                      {entry.status === "graded"
+                        ? `Graded${entry.score === null ? "" : ` at ${entry.score}%`}`
+                        : entry.status === "evaluating"
+                          ? "Evaluation running"
+                        : entry.status === "submitted"
+                          ? "Awaiting evaluation"
+                          : "In progress"}{" "}
+                      · {new Date(entry.completedAt ?? entry.createdAt).toLocaleString()}
+                    </span>
+                  </div>
+                  <button
+                    className="primary"
+                    type="button"
+                    onClick={() => {
+                      window.location.href = `/attempt/${encodeURIComponent(entry.id)}`;
+                    }}
+                  >
+                    {entry.status === "graded"
+                      ? "View grade"
+                      : entry.status === "evaluating"
+                        ? "Check evaluation"
+                      : entry.status === "submitted"
+                        ? "Check status"
+                        : "Continue"}
+                  </button>
+                </article>
+              ))}
+            </div>
           ) : (
             <>
-              {error && (
-                <p className="error" role="alert">
-                  {error}
-                </p>
-              )}
               <div className="catalog-list">
-                {visibleAttempts.length === 0 && (
+                {visibleCreatedTests.length === 0 && (
                   <p className="hint catalog-empty">
-                    {attemptList.length
-                      ? "No attempt matches that search."
-                      : "No attempts have been started yet."}
+                    {createdTests.length
+                      ? "No test or attempt matches that search."
+                      : "You have not created any tests yet."}
                   </p>
                 )}
-                {visibleAttempts.map((entry) => (
-                  <article className="catalog-row" key={entry.id}>
-                    <div className="catalog-main">
-                      <div className="catalog-title-row">
-                        <strong>{entry.setLabel}</strong>
-                        {entry.participantId && entry.condition && (
-                          <span className="pill">
-                            Participant {entry.participantId} ·{" "}
-                            {CONDITION_LABELS[entry.condition]}
+                {visibleCreatedTests.map((test) => {
+                  const expanded = expandedTestIds.has(test.id);
+                  const hasInvitation =
+                    test.apiKeyPayer !== "creator" || test.materialUploader !== "creator";
+                  const allowlistOpen = allowlistOpenTestIds.has(test.id);
+                  return (
+                    <article
+                      className={`created-test workflow-${
+                        workflowFor(test.apiKeyPayer, test.materialUploader).key
+                      }`}
+                      key={test.id}
+                    >
+                      <div className="catalog-row created-test-parent">
+                        <input
+                          className="test-select"
+                          type="checkbox"
+                          aria-label={`Select ${test.name}`}
+                          checked={selectedTestIds.has(test.id)}
+                          onChange={() => toggleTestSelected(test.id)}
+                        />
+                        <div className="catalog-main">
+                          <div className="catalog-title-row">
+                            <strong>{test.name}</strong>
+                            <MaterialTag kind={test.materialKind} />
+                            <WorkflowTag
+                              apiKeyPayer={test.apiKeyPayer}
+                              materialUploader={test.materialUploader}
+                            />
+                            {test.takerAllowlist?.length ? (
+                              <span className="pill">
+                                Restricted · {test.takerAllowlist.length}
+                              </span>
+                            ) : null}
+                          </div>
+                          <span className="catalog-meta">
+                            {test.questionCount}{" "}
+                            {test.questionCount === 1 ? "question" : "questions"} ·{" "}
+                            {test.attempts.length}{" "}
+                            {test.attempts.length === 1 ? "attempt" : "attempts"} ·{" "}
+                            {test.modelId || "No model selected"} · created{" "}
+                            {new Date(test.createdAt).toLocaleString()}
                           </span>
-                        )}
-                        <span
-                          className={`link-state ${entry.linkEnabled ? "open" : "closed"}`}
-                        >
-                          {entry.linkEnabled ? "Link enabled" : "Link disabled"}
-                        </span>
+                        </div>
+                        <div className="catalog-actions">
+                          <button
+                            className="secondary"
+                            type="button"
+                            disabled={sharingSetId === test.id}
+                            onClick={() => void manageCreatedTestInvitation(test)}
+                          >
+                            {sharingSetId === test.id
+                              ? "Working…"
+                              : copiedSetId === test.id
+                                ? "Link copied"
+                                : test.invitationEnabled
+                                  ? "Copy invitation"
+                                  : "Create invitation"}
+                          </button>
+                          {(test.apiKeyPayer !== "creator" ||
+                            test.materialUploader !== "creator") &&
+                            test.invitationEnabled && (
+                            <button
+                              className="secondary"
+                              type="button"
+                              disabled={sharingSetId === test.id}
+                              onClick={() => void manageCreatedTestInvitation(test, true)}
+                            >
+                              Revoke invitation
+                            </button>
+                          )}
+                          {test.apiKeyPayer === "creator" &&
+                            test.materialUploader === "creator" && (
+                            <button
+                              className="secondary"
+                              type="button"
+                              disabled={working}
+                              onClick={() => void showSetOverview(test.id)}
+                            >
+                              Overview
+                            </button>
+                          )}
+                          <button
+                            className="secondary"
+                            type="button"
+                            aria-expanded={allowlistOpen}
+                            onClick={() =>
+                              setAllowlistOpenTestIds((current) => {
+                                const next = new Set(current);
+                                if (next.has(test.id)) next.delete(test.id);
+                                else next.add(test.id);
+                                return next;
+                              })
+                            }
+                          >
+                            {allowlistOpen ? "Hide users" : "Allowed users"}
+                          </button>
+                          <button
+                            className="secondary"
+                            type="button"
+                            aria-expanded={expanded}
+                            onClick={() =>
+                              setExpandedTestIds((current) => {
+                                const next = new Set(current);
+                                if (next.has(test.id)) next.delete(test.id);
+                                else next.add(test.id);
+                                return next;
+                              })
+                            }
+                          >
+                            {expanded ? "Hide attempts" : "Show attempts"}
+                          </button>
+                          <button
+                            className="secondary danger"
+                            type="button"
+                            onClick={() => void deleteCreatedTest(test)}
+                          >
+                            Delete test
+                          </button>
+                        </div>
                       </div>
-                      <span className="catalog-meta">
-                        {entry.answeredCount} of {entry.totalQuestions} answered ·{" "}
-                        {entry.status === "graded"
-                          ? `graded${entry.score === null ? "" : ` at ${entry.score}%`}`
-                          : "in progress"}
-                        {entry.randomize && " · randomized"} ·{" "}
-                        {new Date(entry.createdAt).toLocaleString()}
-                      </span>
-                    </div>
-                    <div className="catalog-actions">
-                      <button
-                        className="secondary danger"
-                        type="button"
-                        disabled={Boolean(entry.participantId)}
-                        title={
-                          entry.participantId
-                            ? `One block of participant ${entry.participantId}'s experiment. Delete the experiment to remove both blocks.`
-                            : undefined
-                        }
-                        onClick={() => void deleteAttemptRow(entry)}
-                      >
-                        Delete
-                      </button>
-                      <button
-                        className="secondary"
-                        type="button"
-                        disabled={resettingId === entry.id}
-                        title="Clear this attempt's answers and run it again from the start. The link and the question order are kept."
-                        onClick={() => void resetAttemptRow(entry)}
-                      >
-                        {resettingId === entry.id ? "Resetting…" : "Reset"}
-                      </button>
-                      <button
-                        className={`secondary ${entry.linkEnabled ? "danger" : ""}`}
-                        type="button"
-                        disabled={togglingLinkId === entry.id}
-                        onClick={() => void toggleAttemptLink(entry)}
-                      >
-                        {togglingLinkId === entry.id
-                          ? "Saving…"
-                          : entry.linkEnabled
-                            ? "Disable link"
-                            : "Enable link"}
-                      </button>
-                      <button
-                        className="primary"
-                        type="button"
-                        disabled={working}
-                        onClick={() => void openAttempt(entry.id)}
-                      >
-                        {entry.status === "graded"
-                          ? "Open"
-                          : entry.answeredCount
-                            ? "Resume"
-                            : "Open"}
-                      </button>
-                    </div>
-                  </article>
-                ))}
+                      {allowlistOpen && (
+                        <div className="created-test-panel">
+                          <CreatedTestAllowlistEditor
+                            key={test.id}
+                            testId={test.id}
+                            resource={hasInvitation ? "template" : "question-set"}
+                            allowlist={test.takerAllowlist}
+                            onSaved={(next) =>
+                              setCreatedTests((current) =>
+                                current.map((row) =>
+                                  row.id === test.id ? { ...row, takerAllowlist: next } : row,
+                                ),
+                              )
+                            }
+                          />
+                        </div>
+                      )}
+                      {expanded && (
+                        <div className="created-test-panel">
+                          {test.attempts.length === 0 ? (
+                            <p className="hint catalog-empty">
+                              No one has started this test yet. Copy the invitation to share it.
+                            </p>
+                          ) : (
+                            test.attempts.map((entry) => (
+                              <div className="catalog-row created-test-attempt" key={entry.id}>
+                                <div className="catalog-main">
+                                  <div className="catalog-title-row">
+                                    <strong>
+                                      {entry.takerUsername
+                                        ? `Attempt by ${entry.takerUsername}`
+                                        : entry.imported ? "Imported attempt" : "Creator attempt"}
+                                    </strong>
+                                    <span className="pill">
+                                      {entry.status === "graded"
+                                        ? `Graded${
+                                            entry.score === null ? "" : ` · ${entry.score}%`
+                                          }`
+                                        : entry.status === "submitted"
+                                          ? "Awaiting evaluation"
+                                          : "In progress"}
+                                    </span>
+                                    {entry.disqualification && <span className="pill" title={entry.disqualification}>Disqualified</span>}
+                                  </div>
+                                  <span className="catalog-meta">
+                                    {entry.paperName} · {entry.answeredCount} of{" "}
+                                    {entry.totalQuestions} answered ·{" "}
+                                    {new Date(entry.createdAt).toLocaleString()}
+                                  </span>
+                                </div>
+                                <div className="catalog-actions">
+                                  <button
+                                    className="secondary"
+                                    type="button"
+                                    disabled={working}
+                                    onClick={() => void openAttempt(entry.id)}
+                                  >
+                                    {entry.status === "graded"
+                                      ? "View report"
+                                      : entry.status === "submitted"
+                                        ? entry.imported ? "Review attempt" : "Evaluate"
+                                        : entry.answeredCount
+                                          ? "Resume"
+                                          : "Open"}
+                                  </button>
+                                  <AttemptJsonExport attemptId={entry.id} />
+                                  <AttemptPdfExport attemptId={entry.id} graded={entry.status === "graded"} />
+                                  {/* An invitation generates a separate question set for each
+                                      taker, so its overview (and print) belongs to the attempt;
+                                      a shared set has its Overview button on the test itself. */}
+                                  {!(
+                                    test.apiKeyPayer === "creator" &&
+                                    test.materialUploader === "creator"
+                                  ) && (
+                                    <button
+                                      className="secondary"
+                                      type="button"
+                                      disabled={working}
+                                      onClick={() => void showSetOverview(entry.questionSetId)}
+                                    >
+                                      Overview
+                                    </button>
+                                  )}
+                                  {!entry.imported && (
+                                    <button
+                                      className="secondary"
+                                      type="button"
+                                      disabled={resettingId === entry.id}
+                                      title="Clear this attempt's answers and run it again from the start. The question order is kept."
+                                      onClick={() => void resetAttemptRow(entry)}
+                                    >
+                                      {resettingId === entry.id ? "Resetting…" : "Reset"}
+                                    </button>
+                                  )}
+                                  <button
+                                    className="secondary danger"
+                                    type="button"
+                                    onClick={() => void deleteAttemptRow(entry)}
+                                  >
+                                    Delete attempt
+                                  </button>
+                                </div>
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
               </div>
             </>
           )}
         </section>
       ) : (
-        <form className="card form-card" onSubmit={generateSet}>
+        <form
+          // Accented in the workflow's colour, so the form being filled in matches the choice.
+          className={`card form-card workflow-accent workflow-${
+            workflowFor(apiKeyPayer, materialUploader).key
+          }`}
+          // Stops Firefox restoring control state on reload: it would re-enable the submit button
+          // in the server HTML before hydration, which React then reports as a mismatch against
+          // the disabled button it renders while no model is selected.
+          autoComplete="off"
+          onSubmit={(event) => {
+            const config = currentConfig;
+            const blankQuestion = config.blocks.findIndex(
+              (block) => block.type === "fixed_free_response" && !block.prompt.trim(),
+            );
+            if (blankQuestion >= 0) {
+              event.preventDefault();
+              const label = config.blocks[blankQuestion].name.trim() || `family ${blankQuestion + 1}`;
+              return setError(`Enter question text for ${label}.`);
+            }
+            // Said here by name rather than left to the server, which refuses it less helpfully.
+            const unfinished = config.blocks.find(
+              (block) => {
+                const rubric = activeFixedRubric(block);
+                return Boolean(rubric && fixedRubricProblems(rubric).length > 0);
+              },
+            );
+            if (unfinished) {
+              event.preventDefault();
+              const index = config.blocks.indexOf(unfinished);
+              return setError(
+                `Finish the fixed rubric of ${unfinished.name.trim() || `family ${index + 1}`} first: its problems are listed under the rubric.`,
+              );
+            }
+            if (apiKeyPayer === "creator" && materialUploader === "creator" && !requireSeb) {
+              return isBatch ? generateBatch(event, config) : generateSet(event, config);
+            }
+            return isBatch
+              ? createInvitationBatch(event, config)
+              : createInvitationTemplate(event, config);
+          }}
+        >
+          {apiKeyPayer === "creator" && (
+            <ProfessorOpenRouterPanel
+              onNotify={notifyFromPanel}
+              endpoint={endpoint}
+              endpoints={endpoints}
+              onEndpointChange={chooseEndpoint}
+            />
+          )}
           <div className="form-section">
-            <div className="section-heading">
-              <div>
-                <span className="field-label">This paper</span>
-                <p className="hint">
-                  Specific to one manuscript and one claimed author. Everything below is
-                  reusable, so the same question configuration can be run against any paper.
-                </p>
-              </div>
-            </div>
             <div className="form-grid">
               <div className="field full">
                 <label htmlFor="setName">
                   Test set name
-                  <FieldHint text="Identifies this set in the saved-set list. Leave blank to use the PDF filename. You can rename it later." />
+                  <FieldHint
+                    text={
+                      isBatch
+                        ? apiKeyPayer === "taker"
+                          ? "Each test is named with this, followed by its manuscript's file name. Test takers don't see it."
+                          : "Each test is named with this, followed by its manuscript's file name. Test takers don't see it. Leave blank to name each test after its PDF."
+                        : apiKeyPayer === "taker" || materialUploader === "taker" || requireSeb
+                          ? "Identifies this test on your dashboard. Test takers don't see it."
+                          : "Identifies this test on your dashboard. Test takers don't see it. Leave blank to use the PDF filename; you can rename it later."
+                    }
+                  />
                 </label>
                 <input
                   className="control"
                   id="setName"
                   value={setName}
                   maxLength={120}
-                  placeholder="e.g. Pilot form A — Gyevnar CHI submission"
+                  placeholder="e.g. My test set"
                   onChange={(event) => setSetName(event.target.value)}
                 />
               </div>
               <div className="field full">
-                <label htmlFor="paper">Manuscript PDF</label>
-                <input
-                  className="control file-control"
-                  id="paper"
-                  name="paper"
-                  type="file"
-                  accept="application/pdf,.pdf"
-                  required
-                  // Judged the moment a file is picked, so the size is known before the
-                  // configuration below is filled in rather than after pressing Generate.
-                  onChange={(event) => {
-                    const picked = event.target.files?.[0];
-                    setPaperError(
-                      picked && picked.size > MAX_PDF_BYTES
-                        ? pdfTooLargeMessage(picked.size)
-                        : "",
-                    );
-                  }}
-                />
-                <small>PDF only, up to {MAX_PDF_LABEL}.</small>
-                {paperError && (
-                  <p className="error" role="alert">
-                    {paperError}
-                  </p>
-                )}
+                <div className="manuscript-heading">
+                  <span className="field-label field-label-row">
+                    Source material
+                    <FieldHint text="Generate questions from a manuscript PDF, or from a codebase to test whether students understand code they wrote." />
+                  </span>
+                  <div className="manuscript-source" role="radiogroup" aria-label="Source material">
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={materialKind === "pdf"}
+                      className={materialKind === "pdf" ? "active" : ""}
+                      onClick={() => chooseMaterialKind("pdf")}
+                    >
+                      Manuscript PDF
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={materialKind === "code"}
+                      className={materialKind === "code" ? "active" : ""}
+                      onClick={() => chooseMaterialKind("code")}
+                    >
+                      Codebase
+                    </button>
+                  </div>
+                </div>
               </div>
-              <div className="field full">
-                <label htmlFor="contributions">Claimed author&apos;s stated contributions</label>
-                {/* No length constraint, blank included: with no statement the generator is told
-                    there is no declared scope and covers the whole manuscript. */}
-                <textarea
-                  className="control"
-                  id="contributions"
-                  name="contributions"
-                  placeholder="Describe the experiments, theory, analysis, writing, or other work the claimed author has contributed..."
-                />
-              </div>
+              {materialUploader === "creator" && (
+                <>
+                  {materialKind === "code" ? (
+                    <CodebaseField
+                      id="codebase"
+                      error={paperError}
+                      onError={setPaperError}
+                      batch={batchManuscripts}
+                      onBatchChange={setBatchManuscripts}
+                      pickContributions
+                    />
+                  ) : (
+                    <ManuscriptField
+                      id="paper"
+                      error={paperError}
+                      onError={setPaperError}
+                      batch={batchManuscripts}
+                      onBatchChange={setBatchManuscripts}
+                    />
+                  )}
+                  {/* A single codebase picks its files inside the codebase field; a batch of
+                      codebases has no one file list, so it keeps a written statement. */}
+                  {(materialKind !== "code" || isBatch) && (
+                    <div className="field full">
+                      <label htmlFor="contributions">
+                        {materialKind === "code"
+                          ? "Which parts of the code did you write?"
+                          : "What material can we test on?"}
+                        <FieldHint
+                          text={
+                            materialKind === "code"
+                              ? "Used for every codebase in the batch. Questions test only the code named here. Leave blank to test the whole codebase."
+                              : "In batch generation, this same statement is used for every manuscript in the batch."
+                          }
+                        />
+                      </label>
+                      {/* No length constraint, blank included: with no statement the generator is told
+                          there is no declared scope and covers the whole manuscript. */}
+                      <textarea
+                        className="control"
+                        id="contributions"
+                        name="contributions"
+                        placeholder={
+                          materialKind === "code"
+                            ? "Name the files, modules, or features that are yours, e.g. src/parser/ and the caching layer in api/cache.py."
+                            : "Describe which sections or aspects of the source material the assessment should address."
+                        }
+                      />
+                    </div>
+                  )}
+                </>
+              )}
+              {mode === "default" && (
+                <div className="field">
+                  <label htmlFor="basicOverallLimit">
+                    Overall time limit
+                    <span className="label-note">minutes</span>
+                    <FieldHint text="Once the budget is spent no further question is served and the attempt is graded. Counts the time questions were actually open, so pausing a session costs nothing. Leave blank for no limit." />
+                  </label>
+                  <input
+                    className="control"
+                    id="basicOverallLimit"
+                    type="number"
+                    min={1}
+                    max={360}
+                    step={1}
+                    value={overallLimitMinutes}
+                    placeholder="No limit"
+                    onChange={(event) => setOverallLimitMinutes(event.target.value)}
+                  />
+                </div>
+              )}
             </div>
           </div>
 
+          <div className="form-section">
+            <div className="section-heading section-heading-compact">
+              <div>
+                <span className="field-label">Proctoring</span>
+              </div>
+            </div>
+            <label className="toggle-row">
+              <input type="checkbox" checked={requireSeb} onChange={(event) => setRequireSeb(event.target.checked)} />
+              Require Safe Exam Browser
+            </label>
+            {requireSeb && <p className="hint">Set an overall time limit. This creates an invitation for each participant to take the assessment in SEB. {apiKeyPayer === "creator" ? "Your connected OpenRouter account pays for generation and grading; participants do not need an API key." : "Participants connect OpenRouter before launching SEB."}</p>}
+          </div>
+
+          {mode === "custom" && (
           <div className="form-section">
             <div className="section-heading">
               <div>
                 <span className="field-label">Question configuration</span>
                 <p className="hint">
-                  Saved and restored by a study set template, independent of the manuscript.
+                  Saved and restored by a question configuration template, independent of the manuscript.
                 </p>
               </div>
             </div>
             <div className="form-grid">
             <div className="field full">
               <span className="field-label field-label-row">
-                Evaluator model
-                <FieldHint text="Type to filter the live OpenRouter catalogue, then pick a model from the list. Recommended models are marked." />
+                Generator and Evaluator model
+                <FieldHint text="Choose a featured model, select See more, or click the magnifying glass to clear the field and search the full catalog." />
               </span>
-              <div className="model-picker">
-                <input
-                  className="search-control"
-                  value={modelSearch}
-                  onChange={(event) => {
-                    setModelSearch(event.target.value);
-                    setModelPickerOpen(true);
-                    if (event.target.value !== selectedModel?.name) setSelectedModel(null);
-                  }}
-                  onFocus={() => setModelPickerOpen(true)}
-                  onBlur={() => window.setTimeout(() => setModelPickerOpen(false), 150)}
-                  placeholder={loadingModels ? "Loading models..." : "Search models"}
-                  disabled={loadingModels}
-                />
-                {modelPickerOpen && !loadingModels && (
-                  <ul className="model-results">
-                    {filteredModels.map((model) => (
-                      <li key={model.id}>
-                        <button
-                          className="model-option"
-                          type="button"
-                          onMouseDown={(event) => event.preventDefault()}
-                          onClick={() => {
-                            setSelectedModel(model);
-                            setModelSearch(model.name);
-                            setModelPickerOpen(false);
-                          }}
-                        >
-                          <strong>
-                            {model.name}{" "}
-                            {model.recommended && <span className="pill">Recommended</span>}
-                          </strong>
-                          <span>{model.id}</span>
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </div>
+              <ModelPicker
+                models={models}
+                selected={selectedModel}
+                search={modelSearch}
+                open={modelPickerOpen}
+                loading={loadingModels}
+                providerName={endpointLabel}
+                onSearchChange={(value) => {
+                  setModelSearch(value);
+                  if (value !== selectedModel?.name) setSelectedModel(null);
+                }}
+                onOpenChange={setModelPickerOpen}
+                onSelect={(model) => {
+                  setSelectedModel(model);
+                  setModelSearch(model.name);
+                }}
+              />
+              <small>
+                {institution
+                  ? `The models ${endpointLabel} offers. Type to filter them.`
+                  : "Featured models are shown first. Click the magnifying glass to clear the field, open the full catalog, and then type to filter it."}
+              </small>
             </div>
 
+            {materialKind === "pdf" && !institution && (
             <div className="field full">
               <label htmlFor="pdfEngine">PDF text extractor</label>
               <select
@@ -1913,12 +3195,13 @@ export function ResearchCaptcha() {
                 <option value="mistral-ocr">Mistral OCR — paid, best for scans</option>
               </select>
             </div>
+            )}
 
             <div className="field">
               <label htmlFor="overallLimit">
                 Overall time limit
                 <span className="label-note">minutes</span>
-                <FieldHint text="Enforced, unlike the per-card soft limits: once the budget is spent no further question is served and the attempt is graded. Counts the time questions were actually open, so pausing a session costs nothing. Leave blank for no limit." />
+                <FieldHint text="Once the budget is spent no further question is served and the attempt is graded. Counts the time questions were actually open, so pausing a session costs nothing. Leave blank for no limit." />
               </label>
               <input
                 className="control"
@@ -1933,23 +3216,32 @@ export function ResearchCaptcha() {
               />
             </div>
 
-            <div className="toggle-group full">
-              <label className="toggle-row">
-                <input
-                  type="checkbox"
-                  checked={randomize}
-                  onChange={(event) => setRandomize(event.target.checked)}
-                />
-                Randomize question order for the first attempt
+            <TakerAllowlistField
+              id="takerAllowlist"
+              value={takerAllowlistText}
+              onChange={setTakerAllowlistText}
+            />
+
+            <div className="field full">
+              <label htmlFor="gradingInstructions">
+                Grading instructions
+                <FieldHint text="Sent with every free-response grading request for tests made from this setup, alongside each question's rubric. They guide how the rubric is applied but do not change its criteria or points. Saved with the template." />
               </label>
-              <CountdownToggle hidden={countdownHidden} onChange={setCountdownHidden} />
+              <textarea
+                className="control"
+                id="gradingInstructions"
+                rows={4}
+                maxLength={20_000}
+                value={gradingInstructions}
+                placeholder="Sent to the grader with every free-response answer, alongside the question's rubric."
+                onChange={(event) => setGradingInstructions(event.target.value)}
+              />
             </div>
 
             <div className="full">
-              <div className="section-heading">
+              <div className="section-heading section-heading-stacked">
                 <div>
-                  <span className="field-label">Question types</span>
-                  <p className="hint">Each card makes one generation request.</p>
+                  <span className="field-label">Question families</span>
                 </div>
                 <div className="add-buttons">
                   <button
@@ -1979,12 +3271,31 @@ export function ResearchCaptcha() {
                     Add free-response
                   </button>
                   <button
+                    className="secondary type-fixed_free_response"
+                    type="button"
+                    onClick={() => setBlocks((current) => [...current, newBlock("fixed_free_response")])}
+                  >
+                    <span className="type-dot" aria-hidden="true" />
+                    Add fixed free-response
+                  </button>
+                  <button
                     className="secondary danger"
                     type="button"
                     disabled={blocks.length === 0}
                     onClick={clearBlocks}
                   >
                     Clear all
+                  </button>
+                  <button
+                    className="collapse-button collapse-all-button"
+                    type="button"
+                    disabled={blocks.length === 0}
+                    aria-expanded={!allBlocksCollapsed}
+                    aria-controls={blocks.map((block) => `${block.id}-body`).join(" ")}
+                    onClick={toggleAllBlocksCollapsed}
+                  >
+                    <span className="collapse-chevron" aria-hidden="true" />
+                    {allBlocksCollapsed ? "Expand all" : "Collapse all"}
                   </button>
                 </div>
               </div>
@@ -1998,168 +3309,377 @@ export function ResearchCaptcha() {
                     <header>
                       <div>
                         <div className="card-title-row">
-                          <span className="question-number">Type {index + 1}</span>
+                          <span className="question-number">Family {index + 1}</span>
                           <span className={`type-chip type-${block.type}`}>
                             {BLOCK_LABELS[block.type]}
                           </span>
                           {block.warmup && <span className="pill">Warm-up</span>}
+                          {collapsedBlocks.has(block.id) && (
+                            <span className="collapsed-summary">
+                              {block.count} {block.count === 1 ? "question" : "questions"}
+                            </span>
+                          )}
                         </div>
                         <h3>{block.name.trim() || BLOCK_LABELS[block.type]}</h3>
                       </div>
-                      <button
-                        className="remove-button"
-                        type="button"
-                        onClick={() =>
-                          setBlocks((current) =>
-                            current.filter((candidate) => candidate.id !== block.id),
-                          )
-                        }
-                      >
-                        Remove
-                      </button>
+                      <div className="question-config-actions">
+                        <button
+                          className="remove-button"
+                          type="button"
+                          onClick={() =>
+                            setBlocks((current) =>
+                              current.filter((candidate) => candidate.id !== block.id),
+                            )
+                          }
+                        >
+                          Remove
+                        </button>
+                        <button
+                          className="collapse-button"
+                          type="button"
+                          aria-expanded={!collapsedBlocks.has(block.id)}
+                          aria-controls={`${block.id}-body`}
+                          onClick={() => toggleBlockCollapsed(block.id)}
+                        >
+                          <span className="collapse-chevron" aria-hidden="true" />
+                          {collapsedBlocks.has(block.id) ? "Expand" : "Collapse"}
+                        </button>
+                      </div>
                     </header>
-                    <div className="config-grid">
-                      <div className="field">
-                        <label htmlFor={`${block.id}-name`}>
-                          Card name
-                          <FieldHint text="Researcher-facing only. Stored with every question this card generates so answers can be grouped by family. Never shown to the participant." />
-                        </label>
-                        <input
-                          className="control"
-                          id={`${block.id}-name`}
-                          value={block.name}
-                          maxLength={80}
-                          placeholder={`e.g. F1 planted error`}
-                          onChange={(event) =>
-                            updateBlock(block.id, { name: event.target.value })
-                          }
-                        />
-                      </div>
-                      <div className="field">
-                        <label htmlFor={`${block.id}-count`}>Number of questions</label>
-                        <input
-                          className="control"
-                          id={`${block.id}-count`}
-                          type="number"
-                          min={1}
-                          max={30}
-                          value={block.count}
-                          onChange={(event) =>
-                            updateBlock(block.id, { count: Number(event.target.value) })
-                          }
-                        />
-                      </div>
-                      {block.type === "fill_blank" && (
+                    {!collapsedBlocks.has(block.id) && (
+                      <div className="config-grid" id={`${block.id}-body`}>
                         <div className="field">
-                          <label htmlFor={`${block.id}-distractors`}>
-                            Distractors per blank
+                          <label htmlFor={`${block.id}-name`}>
+                            Card name
+                            <FieldHint text="Researcher-facing only. Stored with every question this card generates so answers can be grouped by family. Never shown to the participant." />
                           </label>
                           <input
                             className="control"
-                            id={`${block.id}-distractors`}
-                            type="number"
-                            min={0}
-                            max={10}
-                            value={block.distractorsPerBlank}
+                            id={`${block.id}-name`}
+                            value={block.name}
+                            maxLength={80}
+                            placeholder={`e.g. Planted error`}
                             onChange={(event) =>
-                              updateBlock(block.id, {
-                                distractorsPerBlank: Number(event.target.value),
-                              })
+                              updateBlock(block.id, { name: event.target.value })
                             }
                           />
                         </div>
-                      )}
-                      {block.type === "multiple_choice" && (
-                        <div className="field">
-                          <label htmlFor={`${block.id}-options`}>
-                            Options per question
-                            <FieldHint text="Set 2 for true/false items." />
-                          </label>
+                        {block.type !== "fixed_free_response" && (
+                          <>
+                            <div className="field">
+                              <label htmlFor={`${block.id}-count`}>Number of questions</label>
+                              <input
+                                className="control"
+                                id={`${block.id}-count`}
+                                type="number"
+                                min={1}
+                                max={30}
+                                value={countDrafts[block.id] ?? String(block.count)}
+                                onChange={(event) => {
+                                  const raw = event.target.value;
+                                  if (raw === "") {
+                                    setCountDrafts((current) => ({ ...current, [block.id]: "" }));
+                                    return;
+                                  }
+                                  const next = Number(raw);
+                                  if (!Number.isInteger(next) || next < 1 || next > 30) {
+                                    setCountDrafts((current) => ({ ...current, [block.id]: raw }));
+                                    return;
+                                  }
+                                  setCountDrafts((current) => {
+                                    if (!(block.id in current)) return current;
+                                    const { [block.id]: _removed, ...rest } = current;
+                                    return rest;
+                                  });
+                                  setPoolSizeDrafts((current) => {
+                                    if (!(block.id in current)) return current;
+                                    const { [block.id]: _removed, ...rest } = current;
+                                    return rest;
+                                  });
+                                  updateBlock(block.id, {
+                                    count: next,
+                                    candidatePoolSize: Math.max(block.candidatePoolSize, next),
+                                  });
+                                }}
+                                onBlur={() => {
+                                  setCountDrafts((current) => {
+                                    if (!(block.id in current)) return current;
+                                    const { [block.id]: _removed, ...rest } = current;
+                                    return rest;
+                                  });
+                                }}
+                              />
+                            </div>
+                            <div className="field">
+                              <label htmlFor={`${block.id}-candidate-pool`}>
+                                Candidate pool size
+                                <FieldHint text="The model generates this many candidate questions, then randomly selects the configured number of questions above. A larger pool costs more to generate." />
+                              </label>
+                              <input
+                                className="control"
+                                id={`${block.id}-candidate-pool`}
+                                type="number"
+                                min={block.count}
+                                step={1}
+                                value={
+                                  poolSizeDrafts[block.id] ?? String(block.candidatePoolSize)
+                                }
+                                onChange={(event) => {
+                                  const raw = event.target.value;
+                                  if (raw === "") {
+                                    setPoolSizeDrafts((current) => ({
+                                      ...current,
+                                      [block.id]: "",
+                                    }));
+                                    return;
+                                  }
+                                  const next = Number(raw);
+                                  if (!Number.isInteger(next) || next < block.count) {
+                                    setPoolSizeDrafts((current) => ({
+                                      ...current,
+                                      [block.id]: raw,
+                                    }));
+                                    return;
+                                  }
+                                  setPoolSizeDrafts((current) => {
+                                    if (!(block.id in current)) return current;
+                                    const { [block.id]: _removed, ...rest } = current;
+                                    return rest;
+                                  });
+                                  updateBlock(block.id, { candidatePoolSize: next });
+                                }}
+                                onBlur={() => {
+                                  setPoolSizeDrafts((current) => {
+                                    if (!(block.id in current)) return current;
+                                    const { [block.id]: _removed, ...rest } = current;
+                                    return rest;
+                                  });
+                                }}
+                              />
+                            </div>
+                          </>
+                        )}
+                        {block.type === "fill_blank" && (
+                          <div className="field">
+                            <label htmlFor={`${block.id}-distractors`}>
+                              Distractors per blank
+                            </label>
+                            <input
+                              className="control"
+                              id={`${block.id}-distractors`}
+                              type="number"
+                              min={0}
+                              max={10}
+                              value={block.distractorsPerBlank}
+                              onChange={(event) =>
+                                updateBlock(block.id, {
+                                  distractorsPerBlank: Number(event.target.value),
+                                })
+                              }
+                            />
+                          </div>
+                        )}
+                        {block.type === "multiple_choice" && (
+                          <div className="field">
+                            <label htmlFor={`${block.id}-options`}>
+                              Options per question
+                              <FieldHint text="Set 2 for true/false items." />
+                            </label>
+                            <input
+                              className="control"
+                              id={`${block.id}-options`}
+                              type="number"
+                              min={2}
+                              max={10}
+                              value={block.optionsPerQuestion}
+                              onChange={(event) =>
+                                updateBlock(block.id, {
+                                  optionsPerQuestion: Number(event.target.value),
+                                })
+                              }
+                            />
+                          </div>
+                        )}
+                        <label className="toggle-row full">
                           <input
-                            className="control"
-                            id={`${block.id}-options`}
-                            type="number"
-                            min={2}
-                            max={10}
-                            value={block.optionsPerQuestion}
+                            type="checkbox"
+                            checked={block.warmup}
                             onChange={(event) =>
-                              updateBlock(block.id, {
-                                optionsPerQuestion: Number(event.target.value),
-                              })
+                              updateBlock(block.id, { warmup: event.target.checked })
+                            }
+                          />
+                          Warm-up card — asked first and excluded from the overall score
+                        </label>
+                        {/* A free-response card splits its instructions in two, stacked in the
+                            order they are sent; other types have answer keys, not rubrics. */}
+                        <div className="field full">
+                          <label htmlFor={`${block.id}-prompt`}>
+                            {block.type === "fixed_free_response" ? "Question text" : "Question generation prompt"}
+                          </label>
+                          <textarea
+                            className="control prompt-control"
+                            id={`${block.id}-prompt`}
+                            maxLength={20_000}
+                            value={block.prompt}
+                            onChange={(event) =>
+                              updateBlock(block.id, { prompt: event.target.value })
                             }
                           />
                         </div>
-                      )}
-                      <div className="field">
-                        <label htmlFor={`${block.id}-time-limit`}>
-                          Soft time limit (seconds)
-                          <FieldHint text="Shown as a countdown and recorded as an overrun. Answers are never cut off or penalised." />
-                        </label>
-                        <input
-                          className="control"
-                          id={`${block.id}-time-limit`}
-                          type="number"
-                          min={5}
-                          max={3600}
-                          value={block.timeLimitSeconds ?? ""}
-                          placeholder="Leave blank for untimed"
-                          onChange={(event) =>
-                            updateBlock(block.id, {
-                              timeLimitSeconds:
-                                event.target.value === ""
-                                  ? null
-                                  : Number(event.target.value),
-                            })
-                          }
-                        />
+                        {isFreeResponseBlock(block) && (
+                          <div className="field full fixed-rubric">
+                            <div className="fixed-rubric-head">
+                              <span className="field-label field-label-row">
+                                {activeFixedRubric(block) ? "Fixed rubric" : "Model-written rubrics"}
+                                <FieldHint
+                                  text={
+                                    activeFixedRubric(block)
+                                      ? "This rubric grades every question from the card. Each criterion awards the points of one of its levels. Any rubric summary you provide appears with each question."
+                                      : "The model writes a rubric for each question, following the rubric generation prompt."
+                                  }
+                                />
+                              </span>
+                              {activeFixedRubric(block) ? (
+                                <button
+                                  className="inline-link"
+                                  type="button"
+                                  // The rubric is kept, so switching back restores it as it was.
+                                  onClick={() => updateBlock(block.id, { modelWrittenRubric: true })}
+                                >
+                                  Use model-written rubrics instead
+                                </button>
+                              ) : (
+                                <button
+                                  className="inline-link"
+                                  type="button"
+                                  onClick={() =>
+                                    updateBlock(block.id, {
+                                      modelWrittenRubric: false,
+                                      fixedRubric: block.fixedRubric ?? starterFixedRubric(),
+                                    })
+                                  }
+                                >
+                                  {block.fixedRubric
+                                    ? "Use the fixed rubric instead"
+                                    : "Create a fixed rubric"}
+                                </button>
+                              )}
+                            </div>
+                            {activeFixedRubric(block) ? (
+                              <FixedRubricEditor
+                                id={`${block.id}-rubric`}
+                                rubric={block.fixedRubric!}
+                                onChange={(fixedRubric) => updateBlock(block.id, { fixedRubric })}
+                              />
+                            ) : (
+                              <div className="field">
+                                <label htmlFor={`${block.id}-rubric-prompt`}>
+                                  Rubric generation prompt
+                                  <FieldHint
+                                    text={block.type === "fixed_free_response"
+                                      ? "Sent with the question text when the model writes its rubric."
+                                      : "Sent to the model right after the question generation prompt, in the same request. Leave blank to put all instructions in the question prompt."}
+                                  />
+                                </label>
+                                <textarea
+                                  className="control prompt-control"
+                                  id={`${block.id}-rubric-prompt`}
+                                  value={block.rubricPrompt}
+                                  onChange={(event) =>
+                                    updateBlock(block.id, { rubricPrompt: event.target.value })
+                                  }
+                                />
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
-                      <label className="toggle-row full">
-                        <input
-                          type="checkbox"
-                          checked={block.warmup}
-                          onChange={(event) =>
-                            updateBlock(block.id, { warmup: event.target.checked })
-                          }
-                        />
-                        Warm-up card — asked first and excluded from the overall score
-                      </label>
-                      <div className="field full">
-                        <label htmlFor={`${block.id}-prompt`}>
-                          Question {block.type === "free_response" ? "and rubric " : ""}
-                          generation prompt
-                        </label>
-                        <textarea
-                          className="control prompt-control"
-                          id={`${block.id}-prompt`}
-                          value={block.prompt}
-                          onChange={(event) =>
-                            updateBlock(block.id, { prompt: event.target.value })
-                          }
-                        />
-                      </div>
-                    </div>
+                    )}
                   </article>
                 ))}
               </div>
             </div>
             </div>
           </div>
+          )}
 
-          {error && <p className="error" role="alert">{error}</p>}
+          {mode === "default" && (
+            <div className="default-template-summary">
+              <div className="field">
+                <span className="field-label field-label-row">
+                  Generator and Evaluator model
+                  <FieldHint text="Choose a featured model, select See more, or click the magnifying glass to clear the field and search the full catalog." />
+                </span>
+                <ModelPicker
+                  models={models}
+                  selected={selectedModel}
+                  search={modelSearch}
+                  open={modelPickerOpen}
+                  loading={loadingModels}
+                  providerName={endpointLabel}
+                  onSearchChange={(value) => {
+                    setModelSearch(value);
+                    if (value !== selectedModel?.name) setSelectedModel(null);
+                  }}
+                  onOpenChange={setModelPickerOpen}
+                  onSelect={(model) => {
+                    setSelectedModel(model);
+                    setModelSearch(model.name);
+                  }}
+                />
+                  <small>
+                    {institution
+                      ? `The models ${endpointLabel} offers. Type to filter them.`
+                      : "Featured models are shown first. Click the magnifying glass to clear the field, open the full catalog, and then type to filter it."}
+                  </small>
+              </div>
+            </div>
+          )}
+
           <div className="submit-row">
-            <span className="hint">
-              Free-response grading makes one additional model call per free-response card.
-            </span>
+            {apiKeyPayer === "creator" &&
+              materialUploader === "creator" && !requireSeb &&
+              failedGenerationJobId && (
+              <button
+                className="secondary"
+                type="button"
+                disabled={working}
+                onClick={() => void retryGeneration()}
+              >
+                Run interrupted generation again
+              </button>
+            )}
             <button
               className="primary"
               type="submit"
-              disabled={working || !selectedModel || blocks.length === 0}
+              disabled={
+                working ||
+                !selectedModel ||
+                blocks.length === 0 ||
+                ((apiKeyPayer === "taker" || materialUploader === "taker" || requireSeb) &&
+                  !setName.trim())
+              }
             >
-              {working ? "Generating question set…" : "Generate question set"}
+              {working
+                ? isBatch
+                  ? generationStatus || "Preparing uploads…"
+                  : apiKeyPayer === "taker" || materialUploader === "taker" || requireSeb
+                    ? "Publishing invitation…"
+                    : generationStatus || "Preparing upload…"
+                : apiKeyPayer === "taker" || materialUploader === "taker" || requireSeb
+                  ? isBatch
+                    ? "Create invitations"
+                    : "Create and copy invitation"
+                  : isBatch
+                    ? "Generate question sets"
+                    : "Generate question set"}
             </button>
           </div>
         </form>
       )}
+      </>}
+      </div>
+      <ToastStack items={toasts} />
     </main>
   );
 }

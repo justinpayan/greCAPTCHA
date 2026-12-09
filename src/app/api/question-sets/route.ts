@@ -1,30 +1,35 @@
-import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import { and, eq, sql } from "drizzle-orm";
 
 import { db } from "@/db";
-import { questionSets } from "@/db/schema";
-import { createAttempt } from "@/lib/attempts";
+import { questionSets, studyTemplates } from "@/db/schema";
 import { listQuestionSets } from "@/lib/catalog";
+import { enqueueGenerationJob } from "@/lib/jobs";
+import { validateOpenRouterKey } from "@/lib/openrouter";
+import { assertEndpointAllowed } from "@/lib/llm-endpoints";
+import { requireOpenRouterCredential } from "@/lib/openrouter-credentials";
 import {
-  generateQuestionBlock,
-  getOpenRouterModels,
-  usesDirectGemini,
-} from "@/lib/openrouter";
+  loadManuscript,
+  ManuscriptTooLargeError,
+  readManuscriptSource,
+} from "@/lib/manuscript-input";
+import { applyCodeScope, bundleUpload, loadCodebase, readCodebaseSource } from "@/lib/codebase-input";
+import { errorResponseBody } from "@/lib/openrouter-errors";
+import { MAX_UPLOAD_BYTES, uploadTooLargeMessage } from "@/lib/uploads";
+import { parseAllowlist } from "@/lib/allowlist";
+import { requireTestAdministrator } from "@/lib/session";
+import { assertSameOrigin } from "@/lib/security";
 import {
-  MAX_PDF_BYTES,
-  MAX_UPLOAD_BYTES,
-  pdfTooLargeMessage,
-  uploadTooLargeMessage,
-} from "@/lib/uploads";
-import {
+  apiKeyPayerSchema,
   generationConfigSchema,
+  endpointIdSchema,
+  materialKindSchema,
+  materialUploaderSchema,
   pdfEngineSchema,
-  prepareFillQuestions,
-  prepareFreeResponseQuestions,
-  prepareMultipleChoiceQuestions,
-  type StoredQuestion,
 } from "@/lib/quiz";
+import { getTemplate } from "@/lib/templates";
+import { publicErrorMessage } from "@/lib/user-facing-error";
 
 export const runtime = "nodejs";
 export const maxDuration = 300;
@@ -32,9 +37,10 @@ export const maxDuration = 300;
 /** Saved sets for the start screen's searchable list. */
 export async function GET() {
   try {
-    return NextResponse.json({ sets: await listQuestionSets() });
+    const user = await requireTestAdministrator();
+    return NextResponse.json({ sets: await listQuestionSets(user.id) });
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Unable to list question sets.";
+    const message = publicErrorMessage(error, "Unable to list question sets.");
     return NextResponse.json({ error: message }, { status: 400 });
   }
 }
@@ -84,26 +90,71 @@ async function readUploadForm(request: Request): Promise<FormData> {
 
 export async function POST(request: Request) {
   try {
+    assertSameOrigin(request);
+    const user = await requireTestAdministrator();
     const form = await readUploadForm(request);
 
     // The PDF is checked first, ahead of every other field. A manuscript that is too big is the
     // one problem the researcher has already spent an upload on, and hearing about a mis-set
-    // block count instead would send them looking in the wrong place.
-    const file = form.get("paper");
-    if (!(file instanceof File) || file.size === 0) throw new Error("Choose a PDF manuscript.");
-    if (file.type !== "application/pdf" && !file.name.toLowerCase().endsWith(".pdf")) {
-      throw new Error("Only PDF files are supported.");
-    }
-    // Reachable only in the narrow band where the whole body fits the budget but the PDF alone is
-    // over its share of it. The browser applies the same ceiling before uploading.
-    if (file.size > MAX_PDF_BYTES) throw new UploadTooLargeError(pdfTooLargeMessage(file.size));
+    // block count instead would send them looking in the wrong place. A linked PDF is only
+    // checked for shape here; it is downloaded once everything else has been validated.
+    const materialKind = materialKindSchema.parse(form.get("materialKind") ?? "pdf");
+    const manuscript = materialKind === "pdf" ? readManuscriptSource(form) : null;
+    const codebase = materialKind === "code" ? readCodebaseSource(form) : null;
 
-    const contributions = String(form.get("contributions") ?? "").trim();
+    let contributions = String(form.get("contributions") ?? "").trim();
+    const apiKeyPayer = apiKeyPayerSchema.parse(form.get("apiKeyPayer") ?? "creator");
+    const materialUploader = materialUploaderSchema.parse(
+      form.get("materialUploader") ?? "creator",
+    );
+    if (apiKeyPayer !== "creator" || materialUploader !== "creator") {
+      throw new Error("This workflow must be created as a test-taker invitation.");
+    }
+    const sourceTemplateId = String(form.get("sourceTemplateId") ?? "").trim() || null;
+    if (sourceTemplateId) {
+      const template = await getTemplate(sourceTemplateId, user.id);
+      if (
+        template.apiKeyPayer !== apiKeyPayer ||
+        template.materialUploader !== materialUploader
+      ) {
+        throw new Error("The selected template does not match these workflow choices.");
+      }
+    }
     const setName = String(form.get("name") ?? "").trim().slice(0, 120);
+    if (setName) {
+      const [duplicateSet, duplicateTemplate] = await Promise.all([
+        db
+          .select({ id: questionSets.id })
+          .from(questionSets)
+          .where(
+            and(
+              eq(questionSets.ownerUserId, user.id),
+              sql`lower(${questionSets.name}) = lower(${setName})`,
+            ),
+          )
+          .get(),
+        db
+          .select({ id: studyTemplates.id })
+          .from(studyTemplates)
+          .where(
+            and(
+              eq(studyTemplates.ownerUserId, user.id),
+              sql`lower(${studyTemplates.name}) = lower(${setName})`,
+            ),
+          )
+          .get(),
+      ]);
+      if (duplicateSet || duplicateTemplate) {
+        throw new Error(`You already have a test named “${setName}”. Choose a different name.`);
+      }
+    }
+    // OpenRouter, or the institution endpoint the operator assigned this account to.
+    const endpoint = endpointIdSchema.parse(form.get("endpoint") ?? "openrouter");
+    assertEndpointAllowed(user.username, endpoint);
+    const apiKey = await requireOpenRouterCredential(user.id, endpoint);
+    await validateOpenRouterKey(apiKey, { requireSafeguards: true, endpoint });
     const modelId = String(form.get("modelId") ?? "").trim();
     const pdfEngine = pdfEngineSchema.parse(form.get("pdfEngine"));
-    const randomize = form.get("randomize") === "true";
-    const countdownHidden = form.get("countdownHidden") === "true";
     const overallRaw = String(form.get("overallTimeLimitSeconds") ?? "").trim();
     const overallTimeLimitSeconds = overallRaw
       ? z.number().int().min(30).max(21_600).parse(Number(overallRaw))
@@ -119,59 +170,45 @@ export async function POST(request: Request) {
     if (blocks.reduce((sum, block) => sum + block.count, 0) > 50) {
       throw new Error("A question set may contain at most 50 questions.");
     }
+    const takerAllowlist = parseAllowlist(form.get("takerAllowlist"));
+    const gradingInstructions = z
+      .string()
+      .max(20_000, "Grading instructions may be at most 20,000 characters.")
+      .parse(String(form.get("gradingInstructions") ?? "").trim());
 
-    const signature = Buffer.from(await file.slice(0, 5).arrayBuffer()).toString("ascii");
-    if (signature !== "%PDF-") throw new Error("The selected file is not a valid PDF.");
-
-    const selectedModel = (await getOpenRouterModels()).find((model) => model.id === modelId);
-    if (!selectedModel) throw new Error("Choose a model from the OpenRouter catalog.");
-    const effectivePdfEngine = usesDirectGemini(modelId) ? "native" : pdfEngine;
-    if (effectivePdfEngine === "native" && !selectedModel.inputModalities.includes("file")) {
-      throw new Error("The selected model does not advertise native PDF support.");
+    let file: File;
+    if (codebase) {
+      const bundle = await loadCodebase(codebase, modelId, { apiKey, endpoint });
+      // Picked files replace any written statement: they are the declared scope.
+      const scoped = applyCodeScope(bundle, form);
+      if (scoped) contributions = scoped.contributions;
+      file = bundleUpload(scoped?.bundle ?? bundle);
+    } else {
+      file = await loadManuscript(manuscript!);
     }
-
-    const questions: StoredQuestion[] = [];
-    for (const block of blocks) {
-      const result = await generateQuestionBlock({
-        file,
-        contributions,
-        block,
-        previousQuestions: questions,
-        modelId,
-        pdfEngine: effectivePdfEngine,
-      });
-      if (result.type === "fill_blank") {
-        questions.push(...prepareFillQuestions(result.generated, block));
-      } else if (result.type === "multiple_choice") {
-        questions.push(...prepareMultipleChoiceQuestions(result.generated, block));
-      } else {
-        questions.push(...prepareFreeResponseQuestions(result.generated, block));
-      }
-    }
-
-    const questionSetId = randomUUID();
-    await db.insert(questionSets).values({
-      id: questionSetId,
-      schemaVersion: 1,
-      name: setName || null,
-      paperName: file.name,
+    const created = await enqueueGenerationJob(user.id, file, {
+      materialKind,
+      endpoint,
+      setName,
+      sourceTemplateId,
+      apiKeyPayer,
+      materialUploader,
+      credentialOwnerUserId: user.id,
       contributions,
       modelId,
-      pdfEngine: effectivePdfEngine,
+      pdfEngine,
+      randomize: false,
       overallTimeLimitSeconds,
-      configJson: JSON.stringify(blocks),
-      questionsJson: JSON.stringify(questions),
-      createdAt: new Date().toISOString(),
-    });
-
-    // Returns the attempt ID only; no question is served yet, so nothing starts a clock here.
-    const created = await createAttempt({ questionSetId, randomize, countdownHidden });
-    return NextResponse.json(created, { status: 201 });
+      gradingInstructions,
+      blocks,
+      takerAllowlist,
+    }, apiKey);
+    return NextResponse.json(created, { status: 202 });
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Question generation failed.";
     // 413 for a size refusal, so a caller that is not this app's own form can tell an upload
     // that was too big apart from a form that was filled in wrongly.
-    const status = error instanceof UploadTooLargeError ? 413 : 400;
-    return NextResponse.json({ error: message }, { status });
+    const status =
+      error instanceof UploadTooLargeError || error instanceof ManuscriptTooLargeError ? 413 : 400;
+    return NextResponse.json(errorResponseBody(error, "Question generation failed."), { status });
   }
 }

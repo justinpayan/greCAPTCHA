@@ -1,25 +1,39 @@
 import "server-only";
-
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, count, desc, eq, isNull } from "drizzle-orm";
 
 import { db } from "@/db";
-import { questionSetLabel } from "@/lib/catalog";
-import { attemptAnswers, attempts, experiments, questionSets } from "@/db/schema";
+import { AssessmentNotAllowedError, isUsernameAllowed, readStoredAllowlist } from "@/lib/allowlist";
+import { questionSetTestLabel } from "@/lib/catalog";
+import { proctoredAttempt } from "@/lib/seb";
+import {
+  attemptAnswers,
+  attemptFeedback,
+  attemptQuestionFeedback,
+  attempts,
+  questionSetRevisions,
+  questionSets,
+  users,
+} from "@/db/schema";
 import {
   isWarmup,
+  draftHasAnswer,
+  parseDraft,
   questionBlockName,
-  questionTimeLimit,
-  shuffled,
+  orderQuestions,
   toPublicQuestion,
+  withoutGeneratedFixedRubricAdditions,
   type AssessmentResult,
   type AttemptIntro,
   type AttemptOutline,
   type AttemptOutlineItem,
   type AttemptView,
+  type CriterionGrade,
   type FillReview,
+  type MaterialKind,
   type QuestionReview,
   type QuestionTiming,
+  type Rubric,
   type StoredQuestion,
 } from "@/lib/quiz";
 
@@ -32,46 +46,173 @@ import {
  * for question one. The first question is stamped when it is actually served instead.
  *
  * The link starts closed, so an ID that reaches a participant early cannot be used.
+ * Reusable assessment links create an open attempt already assigned to the signed-in taker.
  */
 export async function createAttempt(input: {
   questionSetId: string;
-  randomize: boolean;
-  countdownHidden: boolean;
+  ownerUserId?: string;
+  taker?: { id: string; username: string };
 }): Promise<{ attemptId: string }> {
-  const set = await db
+  return db.transaction(() => insertAttempt(input), { behavior: "immediate" });
+}
+
+function insertAttempt(input: Parameters<typeof createAttempt>[0]) {
+  if (input.ownerUserId) {
+    const limit = Math.max(1, Number(process.env.MAX_ATTEMPTS_PER_ACCOUNT ?? "500"));
+    const existing = db
+      .select({ total: count() })
+      .from(attempts)
+      .innerJoin(questionSets, eq(questionSets.id, attempts.questionSetId))
+      .where(eq(questionSets.ownerUserId, input.ownerUserId))
+      .get();
+    if ((existing?.total ?? 0) >= limit) {
+      throw new Error(`Your account has reached its limit of ${limit} attempts.`);
+    }
+  }
+  const set = db
     .select()
     .from(questionSets)
-    .where(eq(questionSets.id, input.questionSetId))
+    .where(
+      input.ownerUserId
+        ? and(
+            eq(questionSets.id, input.questionSetId),
+            eq(questionSets.ownerUserId, input.ownerUserId),
+          )
+        : eq(questionSets.id, input.questionSetId),
+    )
     .get();
   if (!set) throw new Error("Question set not found.");
 
   const questions = JSON.parse(set.questionsJson) as StoredQuestion[];
-  // Warm-ups lead the attempt in card order and are never shuffled into the sequence, so
-  // every participant meets the same orientation items first and their latencies stay
-  // comparable. Randomization applies to the scored questions only.
-  const warmupOrder = questions.filter(isWarmup).map((question) => question.id);
-  const scoredOrder = questions
-    .filter((question) => !isWarmup(question))
+  const order = (set.questionRevision === 0 ? orderQuestions(questions) : questions)
     .map((question) => question.id);
-  const order = [
-    ...warmupOrder,
-    ...(input.randomize ? shuffled(scoredOrder) : scoredOrder),
-  ];
   const id = randomUUID();
 
-  await db.insert(attempts).values({
+  db.insert(attempts).values({
     id,
     questionSetId: input.questionSetId,
     overallTimeLimitSeconds: set.overallTimeLimitSeconds,
-    randomize: input.randomize,
-    countdownHidden: input.countdownHidden,
-    linkEnabled: false,
+    randomize: false,
+    linkEnabled: Boolean(input.taker),
+    takerUserId: input.taker?.id ?? null,
+    takerUsername: input.taker?.username ?? null,
     questionOrderJson: JSON.stringify(order),
     currentIndex: 0,
     status: "active",
     createdAt: new Date().toISOString(),
-  });
+  }).run();
   return { attemptId: id };
+}
+
+/** Creates or returns the reusable capability URL for an owned question set. */
+export async function createQuestionSetShareLink(questionSetId: string, ownerUserId: string) {
+  const set = await db
+    .select({ shareToken: questionSets.shareToken })
+    .from(questionSets)
+    .where(
+      and(
+        eq(questionSets.id, questionSetId),
+        eq(questionSets.ownerUserId, ownerUserId),
+      ),
+    )
+    .get();
+  if (!set) throw new Error("Question set not found.");
+  const shareToken = set.shareToken ?? randomUUID();
+  if (!set.shareToken) {
+    await db
+      .update(questionSets)
+      .set({ shareToken })
+      .where(and(eq(questionSets.id, questionSetId), isNull(questionSets.shareToken)))
+      .run();
+    const winner = await db
+      .select({ shareToken: questionSets.shareToken })
+      .from(questionSets)
+      .where(eq(questionSets.id, questionSetId))
+      .get();
+    if (!winner?.shareToken) throw new Error("Unable to create the assessment link.");
+    return { participantPath: `/take/${winner.shareToken}` };
+  }
+  return { participantPath: `/take/${shareToken}` };
+}
+
+const takerAttemptCreations = new Map<string, Promise<{ attemptId: string }>>();
+
+/** Gives each signed-in account one independent attempt reached through a reusable set link. */
+export function getOrCreateTakerAttempt(
+  shareToken: string,
+  taker: { id: string; username: string },
+) {
+  const key = `${shareToken}\0${taker.id}`;
+  const active = takerAttemptCreations.get(key);
+  if (active) return active;
+  const creation = createTakerAttemptIfNeeded(shareToken, taker).finally(() => {
+    takerAttemptCreations.delete(key);
+  });
+  takerAttemptCreations.set(key, creation);
+  return creation;
+}
+
+async function createTakerAttemptIfNeeded(
+  shareToken: string,
+  taker: { id: string; username: string },
+) {
+  const set = await db
+    .select()
+    .from(questionSets)
+    .where(eq(questionSets.shareToken, shareToken))
+    .get();
+  if (!set) throw new Error("Assessment link not found.");
+  const existing = await db
+    .select({ attemptId: attempts.id })
+    .from(attempts)
+    .where(
+      and(
+        eq(attempts.questionSetId, set.id),
+        eq(attempts.takerUserId, taker.id),
+      ),
+    )
+    .orderBy(desc(attempts.createdAt))
+    .get();
+  if (existing) return existing;
+  if (
+    set.ownerUserId !== taker.id &&
+    !isUsernameAllowed(taker.username, readStoredAllowlist(set.takerAllowlistJson))
+  ) {
+    throw new AssessmentNotAllowedError(taker.username);
+  }
+
+  return createAttempt({
+    questionSetId: set.id,
+    ownerUserId: set.ownerUserId,
+    taker,
+  });
+}
+
+export async function requireAttemptOwner(attemptId: string, ownerUserId: string) {
+  const row = await db
+    .select({
+      id: attempts.id,
+      status: attempts.status,
+      takerUserId: attempts.takerUserId,
+      ownerUsername: users.username,
+      takerUsername: attempts.takerUsername,
+      imported: attempts.imported,
+    })
+    .from(attempts)
+    .innerJoin(questionSets, eq(questionSets.id, attempts.questionSetId))
+    .innerJoin(users, eq(users.id, questionSets.ownerUserId))
+    .where(and(eq(attempts.id, attemptId), eq(questionSets.ownerUserId, ownerUserId)))
+    .get();
+  if (!row) throw new Error("Attempt not found.");
+  // Attempts completed by their owner before taker tracking was introduced have no recorded
+  // taker. Opening their researcher summary is enough to backfill the only identifiable account.
+  if (row.status === "graded" && !row.imported && !row.takerUserId && !row.takerUsername) {
+    await db
+      .update(attempts)
+      .set({ takerUserId: ownerUserId, takerUsername: row.ownerUsername })
+      .where(and(eq(attempts.id, attemptId), isNull(attempts.takerUserId)))
+      .run();
+  }
 }
 
 /**
@@ -82,74 +223,43 @@ export async function createAttempt(input: {
  * currently open contributes the time it has been open so far, so the figure ticks live.
  */
 export function attemptElapsedMs(
-  answers: Array<{ startedAt: string; submittedAt: string | null; durationMs: number | null }>,
+  answers: Array<{ durationMs: number | null }>,
+  activeQuestionStartedAt: string | null,
 ): number {
-  const now = Date.now();
-  return answers.reduce((total, answer) => {
-    if (answer.submittedAt) return total + (answer.durationMs ?? 0);
-    return total + Math.max(0, now - new Date(answer.startedAt).getTime());
-  }, 0);
+  const recorded = answers.reduce((total, answer) => total + (answer.durationMs ?? 0), 0);
+  return (
+    recorded +
+    (activeQuestionStartedAt
+      ? Math.max(0, Date.now() - new Date(activeQuestionStartedAt).getTime())
+      : 0)
+  );
 }
 
-/** Which block an experiment's attempt is, from its condition and the counterbalanced order. */
-function blockPosition(condition: string | null, foreignFirst: boolean) {
-  return (condition === "foreign") === foreignFirst ? 1 : 2;
+export async function getAttemptState(attemptId: string) {
+  return db.transaction(() => serveAttempt(attemptId), { behavior: "immediate" });
 }
 
-/**
- * What to call an attempt's paper in anything the participant's browser receives.
- *
- * Inside an experiment it is "Paper 1" or "Paper 2" — never the filename, which can betray
- * which of the two papers is the participant's own. Withheld rather than merely hidden in the
- * markup, because a chained run hands the first block's graded result to the browser while the
- * second block is still ahead, where a network tab would be enough to read it.
- *
- * A standalone attempt keeps its real filename: with no second paper there is nothing to give
- * away, and the name is what makes the screen recognisable.
- */
-export async function attemptPaperLabel(
-  attempt: { experimentId: string | null; condition: string | null },
-  fallback: string,
-): Promise<string> {
-  if (!attempt.experimentId) return fallback;
-  const experiment = await db
-    .select({ foreignFirst: experiments.foreignFirst })
-    .from(experiments)
-    .where(eq(experiments.id, attempt.experimentId))
-    .get();
-  if (!experiment) return fallback;
-  return `Paper ${blockPosition(attempt.condition, experiment.foreignFirst)}`;
-}
-
-export async function getAttemptState(
-  attemptId: string,
-): Promise<{ attempt?: AttemptView; result?: AssessmentResult }> {
-  const attempt = await db.select().from(attempts).where(eq(attempts.id, attemptId)).get();
-  if (!attempt) throw new Error("Attempt not found.");
+function serveAttempt(attemptId: string): { attempt?: AttemptView; result?: AssessmentResult; pendingEvaluation?: boolean } {
+  const { attempt, set, order, questionById } = loadAttemptContextLoose(attemptId);
 
   if (attempt.status === "graded" && attempt.gradingJson) {
-    return { result: JSON.parse(attempt.gradingJson) as AssessmentResult };
+    const result = JSON.parse(attempt.gradingJson) as AssessmentResult;
+    return {
+      result: hydrateAssessmentResult(result, {
+        takerUsername: attempt.takerUsername,
+        contributions: set.contributions,
+      }),
+    };
   }
+  if (attempt.status === "submitted") return { pendingEvaluation: true };
 
-  const set = await db
-    .select()
-    .from(questionSets)
-    .where(eq(questionSets.id, attempt.questionSetId))
-    .get();
-  if (!set) throw new Error("Question set not found.");
-
-  const paperName = await attemptPaperLabel(attempt, set.paperName);
-
-  const questions = JSON.parse(set.questionsJson) as StoredQuestion[];
-  const questionById = new Map(questions.map((question) => [question.id, question]));
-  const order = JSON.parse(attempt.questionOrderJson) as string[];
   const questionId = order[attempt.currentIndex];
   const question = questionById.get(questionId);
   if (!question) throw new Error("The attempt references a missing question.");
 
-  // The first serve stamps the clock start and snapshots the soft limit in force at that
-  // moment, so later edits to a question set cannot retroactively change recorded timings.
-  await db
+  const servedAt = new Date().toISOString();
+  // The first serve stamps the question's first visit.
+  db
     .insert(attemptAnswers)
     .values({
       id: randomUUID(),
@@ -157,47 +267,94 @@ export async function getAttemptState(
       questionId,
       questionType: question.type,
       blockName: questionBlockName(question),
-      startedAt: new Date().toISOString(),
-      timeLimitSeconds: questionTimeLimit(question),
+      startedAt: servedAt,
     })
     .onConflictDoNothing()
     .run();
 
-  const answerRow = await getCurrentAnswer(attemptId, questionId);
-  const allAnswers = await db
+  const activeQuestionStartedAt = attempt.activeQuestionStartedAt ?? servedAt;
+  const examStartedAt = proctoredAttempt(attemptId)?.examStartedAt;
+  if (!attempt.activeQuestionStartedAt || attempt.questionRevision === null) {
+    db
+      .update(attempts)
+      .set({ activeQuestionStartedAt, questionRevision: attempt.questionRevision ?? set.questionRevision })
+      .where(eq(attempts.id, attemptId))
+      .run();
+  }
+
+  const answerRow = getCurrentAnswer(attemptId, questionId);
+  const allAnswers = db
     .select({
-      startedAt: attemptAnswers.startedAt,
-      submittedAt: attemptAnswers.submittedAt,
       durationMs: attemptAnswers.durationMs,
+      questionId: attemptAnswers.questionId,
+      answerJson: attemptAnswers.answerJson,
     })
     .from(attemptAnswers)
-    .where(eq(attemptAnswers.attemptId, attemptId));
+    .where(eq(attemptAnswers.attemptId, attemptId)).all();
 
+  const answerByQuestion = new Map(allAnswers.map((answer) => [answer.questionId, answer]));
+  const draft = parseDraft(question, answerRow?.answerJson ?? null);
   return {
     attempt: {
       attemptId,
       questionSetId: set.id,
-      paperName,
+      paperName: set.paperName,
+      materialKind: set.materialKind === "code" ? "code" : "pdf",
+      paperTitle: set.paperTitle ?? null,
       currentIndex: attempt.currentIndex,
       totalQuestions: order.length,
       question: toPublicQuestion(question),
-      countdownHidden: attempt.countdownHidden,
-      elapsedMs: answerRow
-        ? Math.max(0, Date.now() - new Date(answerRow.startedAt).getTime())
-        : 0,
+      draft,
+      questionProgress: order.map((orderedQuestionId, index) => {
+        const orderedQuestion = questionById.get(orderedQuestionId);
+        const saved = answerByQuestion.get(orderedQuestionId);
+        return {
+          position: index + 1,
+          answered: Boolean(
+            orderedQuestion &&
+              draftHasAnswer(parseDraft(orderedQuestion, saved?.answerJson ?? null)),
+          ),
+        };
+      }),
       firstInteractionRecorded: Boolean(answerRow?.firstInteractionAt),
       overallTimeLimitSeconds: attempt.overallTimeLimitSeconds,
-      overallElapsedMs: attemptElapsedMs(allAnswers),
+      overallElapsedMs: examStartedAt == null
+        ? attemptElapsedMs(allAnswers, activeQuestionStartedAt)
+        : Math.max(0, Date.now() - examStartedAt),
     },
   };
+}
+
+/** Pause the current question and serve another question from the fixed attempt order. */
+export async function navigateAttempt(attemptId: string, targetIndex: number) {
+  return db.transaction((tx) => {
+    const { attempt, order } = loadAttemptContext(attemptId);
+    if (attempt.status !== "active") throw new Error("This attempt is already complete.");
+    if (!Number.isInteger(targetIndex) || targetIndex < 0 || targetIndex >= order.length) {
+      throw new Error("Question position is out of range.");
+    }
+    if (targetIndex === attempt.currentIndex) return serveAttempt(attemptId);
+    const now = new Date();
+    const current = tx.select().from(attemptAnswers).where(and(
+      eq(attemptAnswers.attemptId, attemptId),
+      eq(attemptAnswers.questionId, order[attempt.currentIndex]),
+    )).get();
+    if (current && attempt.activeQuestionStartedAt) {
+      const visitMs = Math.max(0, now.getTime() - Date.parse(attempt.activeQuestionStartedAt));
+      tx.update(attemptAnswers).set({ durationMs: (current.durationMs ?? 0) + visitMs })
+        .where(eq(attemptAnswers.id, current.id)).run();
+    }
+    tx.update(attempts).set({ currentIndex: targetIndex, activeQuestionStartedAt: now.toISOString() })
+      .where(eq(attempts.id, attemptId)).run();
+    return serveAttempt(attemptId);
+  }, { behavior: "immediate" });
 }
 
 /**
  * Facts for the landing page that precedes a question set.
  *
  * Reads only. Unlike `getAttemptState` it serves nothing and stamps no `startedAt`, so a
- * participant can sit on the landing page for as long as they like without the first question's
- * clock running.
+ * participant can sit on the landing page for as long as they like without starting the attempt.
  */
 export async function getAttemptIntro(attemptId: string): Promise<AttemptIntro> {
   const quiz = await loadAttemptContextLoose(attemptId);
@@ -210,39 +367,39 @@ export async function getAttemptIntro(attemptId: string): Promise<AttemptIntro> 
     .from(attemptAnswers)
     .where(eq(attemptAnswers.attemptId, attemptId));
 
-  const inOrder = quiz.order
-    .map((questionId) => quiz.questionById.get(questionId))
-    .filter((question): question is StoredQuestion => Boolean(question));
-
   return {
     attemptId,
     totalQuestions: quiz.order.length,
-    timedQuestionCount: inOrder.filter((question) => questionTimeLimit(question) !== null).length,
+    administratorEmail: administratorEmailForSet(quiz.set.id),
     overallTimeLimitSeconds: quiz.attempt.overallTimeLimitSeconds,
     started: served.length > 0,
     status: quiz.attempt.status,
-    countdownHidden: quiz.attempt.countdownHidden,
   };
 }
 
 /** Attempt plus its question set, without requiring a servable current question. */
-async function loadAttemptContextLoose(attemptId: string) {
-  const attempt = await db.select().from(attempts).where(eq(attempts.id, attemptId)).get();
-  if (!attempt) throw new Error("Attempt not found.");
-  const set = await db
-    .select()
-    .from(questionSets)
-    .where(eq(questionSets.id, attempt.questionSetId))
-    .get();
-  if (!set) throw new Error("Question set not found.");
-  const questions = JSON.parse(set.questionsJson) as StoredQuestion[];
+function loadAttemptContextLoose(attemptId: string) {
+  const row = db.select({ attempt: attempts, set: questionSets, archived: questionSetRevisions.questionsJson })
+    .from(attempts)
+    .innerJoin(questionSets, eq(questionSets.id, attempts.questionSetId))
+    .leftJoin(questionSetRevisions, and(
+      eq(questionSetRevisions.questionSetId, attempts.questionSetId),
+      eq(questionSetRevisions.revision, attempts.questionRevision),
+    ))
+    .where(eq(attempts.id, attemptId)).get();
+  if (!row) throw new Error("Attempt not found.");
+  const { attempt, set, archived } = row;
+  if (!archived && attempt.questionRevision !== null && attempt.questionRevision !== set.questionRevision) {
+    throw new Error("The saved questions for this attempt are unavailable.");
+  }
+  const questions = JSON.parse(archived ?? set.questionsJson) as StoredQuestion[];
   const order = JSON.parse(attempt.questionOrderJson) as string[];
   const questionById = new Map(questions.map((question) => [question.id, question]));
   return { attempt, set, questions, order, questionById };
 }
 
-export async function loadAttemptContext(attemptId: string) {
-  const context = await loadAttemptContextLoose(attemptId);
+export function loadAttemptContext(attemptId: string) {
+  const context = loadAttemptContextLoose(attemptId);
   const currentQuestion = context.questionById.get(
     context.order[context.attempt.currentIndex],
   );
@@ -257,19 +414,30 @@ export async function loadAttemptContext(attemptId: string) {
  */
 export async function getAttemptOutline(attemptId: string): Promise<AttemptOutline> {
   const quiz = await loadAttemptContextLoose(attemptId);
-  const experiment = quiz.attempt.experimentId
-    ? await db
-        .select()
-        .from(experiments)
-        .where(eq(experiments.id, quiz.attempt.experimentId))
-        .get()
-    : undefined;
   const answers = await db
     .select()
     .from(attemptAnswers)
     .where(eq(attemptAnswers.attemptId, attemptId));
+  const feedback = await db
+    .select({
+      submittedAt: attemptFeedback.submittedAt,
+      generalComment: attemptFeedback.generalComment,
+    })
+    .from(attemptFeedback)
+    .where(eq(attemptFeedback.attemptId, attemptId))
+    .get();
+  const feedbackComments = feedback
+    ? await db
+        .select({
+          questionId: attemptQuestionFeedback.questionId,
+          comment: attemptQuestionFeedback.comment,
+        })
+        .from(attemptQuestionFeedback)
+        .where(eq(attemptQuestionFeedback.attemptId, attemptId))
+    : [];
   const answeredIds = new Set(
-    answers.filter((answer) => answer.submittedAt).map((answer) => answer.questionId),
+    answers.filter((answer) => answer.submittedAt && (!quiz.attempt.imported || answer.answerJson))
+      .map((answer) => answer.questionId),
   );
 
   const items = quiz.order.map((questionId, index): AttemptOutlineItem => {
@@ -281,7 +449,6 @@ export async function getAttemptOutline(attemptId: string): Promise<AttemptOutli
       type: question.type,
       blockName: questionBlockName(question),
       description: question.description?.trim() ?? "",
-      timeLimitSeconds: questionTimeLimit(question),
       warmup: isWarmup(question),
       answered: answeredIds.has(questionId),
     };
@@ -292,31 +459,39 @@ export async function getAttemptOutline(attemptId: string): Promise<AttemptOutli
   return {
     attemptId,
     questionSetId: quiz.set.id,
-    setLabel: questionSetLabel(quiz.set.name, quiz.set.paperName),
+    takerUsername: quiz.attempt.takerUsername,
+    imported: quiz.attempt.imported,
+    setLabel: await questionSetTestLabel(quiz.set.id),
     paperName: quiz.set.paperName,
+    contributions: quiz.set.contributions,
     modelId: quiz.set.modelId,
+    apiKeyPayer: quiz.set.apiKeyPayer === "taker" ? "taker" : "creator",
+    materialUploader: quiz.set.materialUploader === "taker" ? "taker" : "creator",
     status: quiz.attempt.status,
+    disqualification: proctoredAttempt(attemptId)?.disqualification,
+    generalFeedback: feedback?.generalComment,
     linkEnabled: quiz.attempt.linkEnabled,
-    experiment: experiment
-      ? {
-          participantId: experiment.participantId,
-          condition: quiz.attempt.condition === "foreign" ? "foreign" : "own",
-          blockPosition: blockPosition(quiz.attempt.condition, experiment.foreignFirst),
-          foreignStratum:
-            experiment.foreignStratum === "out_of_field" ? "out_of_field" : "in_field",
-        }
-      : null,
     totalQuestions: items.length,
     answeredCount,
     scoredQuestionCount: items.filter((item) => !item.warmup).length,
     graded,
-    gradable: !graded && answeredCount === items.length && items.length > 0,
+    gradable: !graded && (quiz.attempt.imported
+      ? quiz.attempt.status === "submitted"
+      : answeredCount === items.length && items.length > 0),
     participantBaseUrl: (process.env.PUBLIC_BASE_URL ?? "").trim().replace(/\/+$/, ""),
+    examineeFeedback: feedback
+      ? {
+          commentsByQuestionId: Object.fromEntries(
+            feedbackComments.map((item) => [item.questionId, item.comment]),
+          ),
+          submittedAt: feedback.submittedAt,
+        }
+      : null,
     items,
   };
 }
 
-export async function getCurrentAnswer(attemptId: string, questionId: string) {
+export function getCurrentAnswer(attemptId: string, questionId: string) {
   return db
     .select()
     .from(attemptAnswers)
@@ -329,10 +504,71 @@ export async function getCurrentAnswer(attemptId: string, questionId: string) {
     .get();
 }
 
+/** A free response's stored grading: overall feedback, and marks per criterion when graded. */
+type StoredFreeResponseFeedback = {
+  feedback?: string;
+  criteria?: Array<{
+    criterionIndex: number;
+    awarded: number;
+    justification: string;
+    spans?: Array<{ start: number; end: number }>;
+  }>;
+};
+
+/**
+ * The stored per-criterion marks joined to the rubric they belong to. Undefined when the answer
+ * was never marked criterion by criterion (skipped, out of time, or graded before this existed),
+ * so the review falls back to the rubric and overall feedback alone.
+ */
+function criterionGradesFor(
+  rubric: Rubric,
+  stored: StoredFreeResponseFeedback["criteria"],
+): CriterionGrade[] | undefined {
+  if (!stored?.length) return undefined;
+  const byIndex = new Map(stored.map((entry) => [entry.criterionIndex, entry]));
+  return rubric.criteria.map((criterion, index) => {
+    const entry = byIndex.get(index);
+    return {
+      criterion: criterion.criterion,
+      points: criterion.points,
+      awarded: entry?.awarded ?? 0,
+      justification: entry?.justification ?? "",
+      spans: entry?.spans ?? [],
+    };
+  });
+}
+
+/** Brings older stored grade payloads up to date for review. */
+export function hydrateAssessmentResult(
+  result: AssessmentResult,
+  extras: { takerUsername?: string | null; contributions?: string | null },
+): AssessmentResult {
+  return {
+    ...result,
+    administratorEmail: administratorEmailForSet(result.questionSetId),
+    takerUsername: result.takerUsername ?? extras.takerUsername ?? null,
+    contributions: result.contributions ?? extras.contributions ?? "",
+    questions: (result.questions ?? []).map((question) =>
+      question.type === "free_response"
+        ? { ...question, rubric: withoutGeneratedFixedRubricAdditions(question.rubric) }
+        : question,
+    ),
+  };
+}
+
+function administratorEmailForSet(questionSetId: string): string | null {
+  return db.select({ email: users.verifiedEmail }).from(questionSets)
+    .innerJoin(users, eq(users.id, questionSets.ownerUserId))
+    .where(eq(questionSets.id, questionSetId)).get()?.email ?? null;
+}
+
 export function buildResult(input: {
   attemptId: string;
   questionSetId: string;
+  takerUsername: string | null;
   paperName: string;
+  materialKind?: MaterialKind;
+  contributions: string;
   order: string[];
   questions: StoredQuestion[];
   answers: Array<typeof attemptAnswers.$inferSelect>;
@@ -351,10 +587,8 @@ export function buildResult(input: {
       skipped: boolean;
       timedOut: boolean;
     } = {
-      durationMs: answer.durationMs ?? 0,
+      durationMs: answer.durationMs ?? null,
       firstInteractionMs: answer.firstInteractionMs ?? null,
-      timeLimitSeconds: answer.timeLimitSeconds ?? null,
-      overrunMs: answer.overrunMs ?? null,
       warmup: isWarmup(question),
       skipped: answer.skipped,
       timedOut: answer.timedOut,
@@ -388,21 +622,23 @@ export function buildResult(input: {
         score: answer.score,
       };
     }
+    const stored = JSON.parse(answer.feedbackJson ?? "{}") as StoredFreeResponseFeedback;
     return {
       ...timing,
       type: "free_response",
       questionId,
       prompt: question.prompt,
+      ...(question.fixedPrompt ? { fixedPrompt: question.fixedPrompt } : {}),
       response: (JSON.parse(answer.answerJson ?? "{}") as { response?: string }).response ?? "",
-      rubric: question.rubric,
+      rubric: withoutGeneratedFixedRubricAdditions(question.rubric),
       score: answer.score,
-      feedback:
-        (JSON.parse(answer.feedbackJson ?? "{}") as { feedback?: string }).feedback ?? "",
+      feedback: stored.feedback ?? "",
+      criterionGrades: criterionGradesFor(question.rubric, stored.criteria),
     };
   });
 
   // Warm-ups are graded and reviewed but contribute nothing to the headline number, so a
-  // near-certain 100 cannot inflate the score or compress the between-condition gap.
+  // near-certain 100 cannot inflate the score.
   const scoredReviews = reviews.filter((review) => !review.warmup);
   const overallScore =
     scoredReviews.reduce((sum, review) => sum + review.score, 0) /
@@ -410,7 +646,11 @@ export function buildResult(input: {
   return {
     attemptId: input.attemptId,
     questionSetId: input.questionSetId,
+    administratorEmail: administratorEmailForSet(input.questionSetId),
+    takerUsername: input.takerUsername,
     paperName: input.paperName,
+    ...(input.materialKind === "code" ? { materialKind: "code" as const } : {}),
+    contributions: input.contributions,
     overallScore: scoredReviews.length ? Math.round(overallScore * 10) / 10 : 0,
     scoredQuestionCount: scoredReviews.length,
     warmupQuestionCount: reviews.length - scoredReviews.length,

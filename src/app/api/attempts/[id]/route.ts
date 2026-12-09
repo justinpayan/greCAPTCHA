@@ -1,9 +1,12 @@
 import { NextResponse } from "next/server";
 
+import { isAssessmentNotAllowedError } from "@/lib/allowlist";
 import { AttemptClosedError, requireOpenAttempt } from "@/lib/attempt-access";
 import { closeForTimeout, overallBudget } from "@/lib/attempt-close";
 import { getAttemptState } from "@/lib/attempts";
 import { deleteAttempt, setAttemptLinkEnabled } from "@/lib/catalog";
+import { requireTestAdministrator } from "@/lib/session";
+import { publicErrorMessage } from "@/lib/user-facing-error";
 
 export const runtime = "nodejs";
 
@@ -13,13 +16,25 @@ export const runtime = "nodejs";
  * session; the Start button on the plan page passes the guard.
  */
 function errorResponse(error: unknown, fallback: string) {
-  if (error instanceof AttemptClosedError) {
+  if (isAssessmentNotAllowedError(error)) {
     return NextResponse.json(
-      { error: error.message, locked: true, paused: error.paused },
+      { error: error.message, notAllowed: true, username: error.username },
       { status: 403 },
     );
   }
-  const message = error instanceof Error ? error.message : fallback;
+  if (error instanceof AttemptClosedError) {
+    return NextResponse.json(
+      {
+        error: error.message,
+        locked: true,
+        paused: error.paused,
+        expired: error.expired,
+        claimed: error.claimed,
+      },
+      { status: 403 },
+    );
+  }
+  const message = publicErrorMessage(error, fallback);
   return NextResponse.json(
     { error: message },
     { status: message === "Attempt not found." ? 404 : 400 },
@@ -32,12 +47,13 @@ export async function GET(
 ) {
   try {
     const { id } = await context.params;
-    await requireOpenAttempt(id);
+    await requireOpenAttempt(id, { claim: true });
     // No further question is served once the overall budget is spent. Checked here rather than
     // inside getAttemptState, which would stamp a clock start before anyone noticed.
     const budget = await overallBudget(id);
     if (budget.exhausted) {
-      return NextResponse.json({ result: await closeForTimeout(id) });
+      const grading = await closeForTimeout(id);
+      return NextResponse.json(grading, { status: "result" in grading ? 200 : 202 });
     }
     return NextResponse.json(await getAttemptState(id));
   } catch (error) {
@@ -54,12 +70,15 @@ export async function PATCH(
   context: { params: Promise<{ id: string }> },
 ) {
   try {
+    const user = await requireTestAdministrator();
     const { id } = await context.params;
     const body = (await request.json().catch(() => ({}))) as { linkEnabled?: unknown };
     if (typeof body.linkEnabled !== "boolean") {
       throw new Error("linkEnabled must be true or false.");
     }
-    return NextResponse.json({ linkEnabled: await setAttemptLinkEnabled(id, body.linkEnabled) });
+    return NextResponse.json({
+      linkEnabled: await setAttemptLinkEnabled(id, body.linkEnabled, user.id),
+    });
   } catch (error) {
     return errorResponse(error, "Unable to update the attempt link.");
   }
@@ -71,8 +90,9 @@ export async function DELETE(
   context: { params: Promise<{ id: string }> },
 ) {
   try {
+    const user = await requireTestAdministrator();
     const { id } = await context.params;
-    await deleteAttempt(id);
+    await deleteAttempt(id, user.id);
     return NextResponse.json({ deleted: true });
   } catch (error) {
     return errorResponse(error, "Unable to delete the attempt.");

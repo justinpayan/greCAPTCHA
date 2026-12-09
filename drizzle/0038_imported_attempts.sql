@@ -1,0 +1,1 @@
+ALTER TABLE `attempts` ADD `imported` integer DEFAULT false NOT NULL;

@@ -2,10 +2,18 @@
 
 import { useState } from "react";
 
+import { AttemptImport } from "@/components/attempt-transfer";
 import { Brand } from "@/components/brand";
-
+import { PrintableQuestionSet } from "@/components/printable-question-set";
+import { QuestionSetEditor } from "@/components/question-set-editor";
+import { TakerAllowlistField } from "@/components/taker-allowlist-field";
+import { WorkflowTag } from "@/components/workflow-tag";
 import { MathText } from "@/components/quiz/math-text";
+import { QuestionPrompt } from "@/components/quiz/question-prompt";
+import { formatAllowlist } from "@/lib/allowlist";
+import { downloadQuestionPdfs } from "@/lib/download-question-pdfs";
 import type { QuestionSetOverview, StoredQuestion } from "@/lib/quiz";
+import { userFacingMessage } from "@/lib/user-facing-error";
 
 const TYPE_LABELS = {
   fill_blank: "Fill in the blank",
@@ -64,7 +72,7 @@ function ItemDetail({ question }: { question: StoredQuestion }) {
     return (
       <div className="item-detail">
         <p className="item-text">
-          <MathText text={question.prompt} />
+          <QuestionPrompt text={question.prompt} />
         </p>
         <ul className="item-options">
           {question.options.map((option) => {
@@ -88,7 +96,7 @@ function ItemDetail({ question }: { question: StoredQuestion }) {
   return (
     <div className="item-detail">
       <p className="item-text">
-        <MathText text={question.prompt} />
+        <QuestionPrompt text={question.prompt} fixedPrompt={question.fixedPrompt} />
       </p>
       <span className="review-label">Rubric</span>
       <p className="item-note">
@@ -106,17 +114,27 @@ function ItemDetail({ question }: { question: StoredQuestion }) {
           </li>
         ))}
       </ul>
+      {question.rubric.gradingNote && (
+        <p className="item-note">
+          <MathText text={question.rubric.gradingNote} />
+        </p>
+      )}
+      {question.rubric.sampleAnswers && (
+        <>
+          <span className="review-label">Sample answers</span>
+          <p className="item-note">
+            <strong>Partial credit:</strong>{" "}
+            <MathText text={question.rubric.sampleAnswers.partial} />
+          </p>
+          <p className="item-note">
+            <strong>Full credit:</strong> <MathText text={question.rubric.sampleAnswers.full} />
+          </p>
+        </>
+      )}
     </div>
   );
 }
 
-/**
- * A saved set's contents, readable without spending an attempt on it.
- *
- * Researcher-facing: it names each card and what each item probes, so it must not be on screen
- * while a participant is working. The rename lives here rather than as an inline edit in the list,
- * so renaming a set and seeing what is in it are the same act.
- */
 /** Whole minutes in the field, seconds in the data. Empty means no overall limit. */
 function limitToMinutes(seconds: number | null) {
   return seconds === null ? "" : String(Math.round(seconds / 60));
@@ -125,17 +143,40 @@ function limitToMinutes(seconds: number | null) {
 export function SetOverview({
   overview,
   onSaved,
+  onQuestionsSaved,
   onBack,
+  onImported,
 }: {
   overview: QuestionSetOverview;
-  onSaved: (patch: { name: string; overallTimeLimitSeconds: number | null }) => void;
+  onSaved: (patch: {
+    overallTimeLimitSeconds: number | null;
+    takerAllowlist: string[] | null;
+  }) => void;
+  onQuestionsSaved: (overview: QuestionSetOverview) => void;
   onBack: () => void;
+  onImported: (questionSetId: string) => void;
 }) {
-  const [name, setName] = useState(overview.name);
   const [limitMinutes, setLimitMinutes] = useState(limitToMinutes(overview.overallTimeLimitSeconds));
+  const [allowlistText, setAllowlistText] = useState(formatAllowlist(overview.takerAllowlist));
   const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
+  const [downloading, setDownloading] = useState<"questions" | "key" | null>(null);
+  const [downloadError, setDownloadError] = useState("");
+  const [editingQuestions, setEditingQuestions] = useState(false);
+
+  async function downloadSet(withKey: boolean) {
+    setDownloadError("");
+    setDownloading(withKey ? "key" : "questions");
+    try {
+      await downloadQuestionPdfs({ format: "pdf", ids: [overview.id], withKey });
+    } catch (caught) {
+      setDownloadError(userFacingMessage(caught, "Unable to download the question PDF."));
+    } finally {
+      setDownloading(null);
+    }
+  }
+
   /** Items whose full text is showing. Several at once, since checking a bank means reading it. */
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
 
@@ -152,10 +193,10 @@ export function SetOverview({
 
   const warmups = overview.items.filter((item) => item.warmup).length;
   const savedMinutes = limitToMinutes(overview.overallTimeLimitSeconds);
-  const nameChanged = name !== overview.name;
   const limitChanged = limitMinutes.trim() !== savedMinutes;
   const nextLimitSeconds = limitMinutes.trim() ? Number(limitMinutes) * 60 : null;
-  const changed = nameChanged || limitChanged;
+  const allowlistChanged = allowlistText !== formatAllowlist(overview.takerAllowlist);
+  const changed = limitChanged || allowlistChanged;
 
   /** Sends only the fields that changed, so saving one cannot clear the other. */
   async function save() {
@@ -163,9 +204,12 @@ export function SetOverview({
     setStatus("");
     setError("");
     try {
-      const body: { name?: string; overallTimeLimitSeconds?: number | null } = {};
-      if (nameChanged) body.name = name;
+      const body: {
+        overallTimeLimitSeconds?: number | null;
+        allowlist?: string;
+      } = {};
       if (limitChanged) body.overallTimeLimitSeconds = nextLimitSeconds;
+      if (allowlistChanged) body.allowlist = allowlistText;
 
       const response = await fetch(`/api/question-sets/${encodeURIComponent(overview.id)}`, {
         method: "PATCH",
@@ -175,16 +219,19 @@ export function SetOverview({
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.error ?? "Unable to update the set.");
 
-      const savedName = nameChanged ? (payload.name as string) : overview.name;
       const savedLimit = limitChanged
         ? (payload.overallTimeLimitSeconds as number | null)
         : overview.overallTimeLimitSeconds;
-      onSaved({ name: savedName, overallTimeLimitSeconds: savedLimit });
+      const savedAllowlist = allowlistChanged
+        ? ((payload.allowlist as string[] | null) ?? null)
+        : overview.takerAllowlist;
+      if (allowlistChanged) setAllowlistText(formatAllowlist(savedAllowlist));
+      onSaved({
+        overallTimeLimitSeconds: savedLimit,
+        takerAllowlist: savedAllowlist,
+      });
 
       const notes: string[] = [];
-      if (nameChanged) {
-        notes.push(savedName ? "Name saved." : "Name cleared — the PDF filename is used instead.");
-      }
       if (limitChanged) {
         notes.push(
           savedLimit === null
@@ -202,24 +249,40 @@ export function SetOverview({
               } not started.`,
         );
       }
+      if (allowlistChanged) {
+        notes.push(
+          savedAllowlist?.length
+            ? `Restricted to ${savedAllowlist.length} username${savedAllowlist.length === 1 ? "" : "s"}.`
+            : "Anyone with the link can take this test.",
+        );
+      }
       setStatus(notes.join(" "));
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Unable to update the set.");
+      setError(userFacingMessage(caught, "Unable to update the set."));
     } finally {
       setSaving(false);
     }
   }
 
   return (
-    <main className="app-shell">
+    <main className="app-shell dashboard-shell set-overview-shell">
       <Brand onHome={onBack} />
 
       <header className="quiz-header sequential-header">
         <div>
           <p className="eyebrow">Question set</p>
-          <h1>{name.trim() || overview.paperName}</h1>
+          <WorkflowTag
+            apiKeyPayer={overview.apiKeyPayer}
+            materialUploader={overview.materialUploader}
+          />
+          <h1>{overview.label}</h1>
           <div className="quiz-meta">
-            {overview.paperName} · {overview.modelId} · {overview.pdfEngine}
+            {overview.paperName} · {overview.modelId} ·{" "}
+            {overview.materialKind === "code"
+              ? "codebase"
+              : overview.pdfEngine === "native"
+                ? "native parsing"
+                : overview.pdfEngine}
           </div>
         </div>
         <div className="summary-header-side">
@@ -235,34 +298,8 @@ export function SetOverview({
         </div>
       </header>
 
-      <p className="lede summary-notice">
-        This page is for the researcher. It names each card and what each item probes, so do not
-        leave it on screen once an assessment is handed over.
-      </p>
-
       <section className="card participant-link">
         <div className="form-grid">
-          <div className="field">
-            <label htmlFor="setName">Set name</label>
-            <input
-              className="control"
-              id="setName"
-              value={name}
-              maxLength={120}
-              placeholder={overview.paperName}
-              onChange={(event) => setName(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" && changed) void save();
-              }}
-            />
-            <small>
-              Blank falls back to the PDF filename. Renaming touches nothing else — the questions,
-              the {overview.attemptCount}{" "}
-              {overview.attemptCount === 1 ? "attempt" : "attempts"} on this set and their answers
-              are unaffected.
-            </small>
-          </div>
-
           <div className="field">
             <label htmlFor="setLimit">
               Overall time limit
@@ -282,12 +319,13 @@ export function SetOverview({
                 if (event.key === "Enter" && changed) void save();
               }}
             />
-            <small>
-              Enforced: once spent, no further question is served. Changing it also updates attempts
-              on this set that have not started; one already under way keeps the budget it began
-              with.
-            </small>
           </div>
+
+          <TakerAllowlistField
+            id="setAllowlist"
+            value={allowlistText}
+            onChange={setAllowlistText}
+          />
         </div>
 
         <div className="set-save-row">
@@ -310,29 +348,63 @@ export function SetOverview({
           Attempts: <strong>{overview.attemptCount}</strong>
         </span>
         <span>
-          Experiments: <strong>{overview.experimentCount}</strong>
-        </span>
-        <span>
           Generated: <strong>{new Date(overview.createdAt).toLocaleString()}</strong>
         </span>
       </div>
 
+      {!editingQuestions && <AttemptImport key={overview.id} overview={overview} onImported={onImported} />}
+
+      {editingQuestions ? (
+        <QuestionSetEditor
+          overview={overview}
+          onCancel={() => setEditingQuestions(false)}
+          onSaved={(updated) => {
+            onQuestionsSaved(updated);
+            setEditingQuestions(false);
+            setStatus("Test saved.");
+          }}
+        />
+      ) : <>
       <div className="list-toolbar">
         <span className="hint">
           {overview.items.length} {overview.items.length === 1 ? "item" : "items"}
           {expanded.size > 0 && ` · ${expanded.size} expanded`}
         </span>
-        <button
-          className="secondary"
-          type="button"
-          disabled={overview.items.length === 0}
-          onClick={() =>
-            setExpanded(allOpen ? new Set() : new Set(overview.items.map((i) => i.questionId)))
-          }
-        >
-          {allOpen ? "Collapse all" : "Expand all"}
-        </button>
+        <div className="list-toolbar-actions">
+          <button className="primary" type="button"
+            onClick={() => { setStatus(""); setEditingQuestions(true); }}>
+            Edit test
+          </button>
+          <button
+            className="secondary"
+            type="button"
+            disabled={overview.items.length === 0 || downloading !== null}
+            onClick={() => void downloadSet(false)}
+          >
+            {downloading === "questions" ? "Preparing PDF…" : "Download question set"}
+          </button>
+          <button
+            className="secondary"
+            type="button"
+            disabled={overview.items.length === 0 || downloading !== null}
+            onClick={() => void downloadSet(true)}
+          >
+            {downloading === "key" ? "Preparing PDF…" : "Download with answer key"}
+          </button>
+          <button
+            className="secondary"
+            type="button"
+            disabled={overview.items.length === 0}
+            onClick={() =>
+              setExpanded(allOpen ? new Set() : new Set(overview.items.map((i) => i.questionId)))
+            }
+          >
+            {allOpen ? "Collapse all" : "Expand all"}
+          </button>
+        </div>
       </div>
+
+      {downloadError && <p className="error" role="alert">{downloadError}</p>}
 
       <section className="summary-list">
         {overview.items.map((item) => {
@@ -350,7 +422,6 @@ export function SetOverview({
                 <span className={`type-chip type-${item.type}`}>{TYPE_LABELS[item.type]}</span>
                 {item.blockName && <span className="summary-block">{item.blockName}</span>}
                 {item.warmup && <span className="pill">Warm-up</span>}
-                <span className="summary-limit">{formatLimit(item.timeLimitSeconds)}</span>
                 <span className="item-caret" aria-hidden="true">
                   {open ? "−" : "+"}
                 </span>
@@ -367,6 +438,7 @@ export function SetOverview({
           );
         })}
       </section>
+      </>}
 
       {error && (
         <p className="error" role="alert">
@@ -376,14 +448,12 @@ export function SetOverview({
       {status && <p className="template-status">{status}</p>}
 
       <div className="quiz-actions sequential-actions">
-        <span className="hint">
-          Stored order. Warm-ups move to the front when an attempt is created, and the rest are
-          shuffled if that attempt randomizes them.
-        </span>
         <button className="secondary" type="button" onClick={onBack}>
           Back to dashboard
         </button>
       </div>
+
+      <PrintableQuestionSet overview={overview} withKey={false} />
     </main>
   );
 }

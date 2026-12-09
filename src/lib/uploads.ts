@@ -6,9 +6,9 @@
  */
 
 /**
- * The real ceiling, and it is not ours: Next clones the request body so that middleware can read
- * it, and `experimental.middlewareClientMaxBodySize` caps that clone at 10 MiB by default. This
- * app's middleware matches every path, so every upload is cloned. Past the cap the body is
+ * The real ceiling, and it is not ours: Next clones the request body so that proxy can read
+ * it, and `experimental.proxyClientMaxBodySize` caps that clone at 10 MiB by default. This
+ * app's proxy matches every path, so every upload is cloned. Past the cap the body is
  * **silently truncated** — the handler then receives half a multipart envelope and
  * `request.formData()` fails with "Failed to parse body as FormData", which tells the researcher
  * nothing at all.
@@ -84,5 +84,20 @@ export function uploadTooLargeMessage(bytes: number | null): string {
     `${measured}An upload may total ${MAX_UPLOAD_LABEL}, counting the manuscript PDF ` +
     `(${MAX_PDF_LABEL} or smaller) and the contributions statement together. ` +
     `Use a smaller PDF, or a shorter statement, and try again.`
+  );
+}
+
+/** The most a codebase ZIP may weigh: the same share of the request budget a PDF gets. */
+export const MAX_ZIP_BYTES = MAX_PDF_BYTES;
+
+/** Advertised ZIP ceiling, e.g. "9.9 MiB". */
+export const MAX_ZIP_LABEL = formatBytes(MAX_ZIP_BYTES);
+
+/** Why an oversized ZIP was refused, and the usual way out: dependencies and build output. */
+export function zipTooLargeMessage(bytes: number): string {
+  return (
+    `This ZIP is ${formatBytes(bytes - MAX_ZIP_BYTES)} over the limit. An upload may total ` +
+    `${MAX_UPLOAD_LABEL}, so the archive itself must be ${MAX_ZIP_LABEL} or smaller. Leave out ` +
+    `dependency folders (such as node_modules or .venv), build output, and data files, and zip it again.`
   );
 }

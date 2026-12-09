@@ -2,29 +2,28 @@
 
 import { useState } from "react";
 
+import { Brand } from "@/components/brand";
 import type { AttemptIntro } from "@/lib/quiz";
+import { userFacingMessage } from "@/lib/user-facing-error";
 
 /**
  * The landing page shown before a question set.
  *
  * Nothing has been served when this is on screen, so the first question's clock has not
  * started; pressing Start is what begins it. That makes this more than a title card — it moves
- * the start of timing to a moment the participant chooses, instead of whenever the page
+ * the start of timing to a moment the examinee chooses, instead of whenever the page
  * happened to load or the laptop happened to be handed over.
  *
- * Participant-facing, and deliberately says very little. The paper is not named here: a
- * filename can hint at which of the two papers is the participant's own, which is exactly what
- * the study design must not reveal.
+ * Examinee-facing, and deliberately says very little.
  */
 export function AttemptIntroPage({
   intro,
-  blockProgress,
   onStart,
+  proctored = false,
 }: {
   intro: AttemptIntro;
-  /** "Paper 2 of 2" during a chained experiment run. */
-  blockProgress?: { index: number; total: number };
   onStart: () => Promise<void> | void;
+  proctored?: boolean;
 }) {
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState("");
@@ -35,48 +34,41 @@ export function AttemptIntroPage({
     try {
       await onStart();
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Unable to start.");
+      setError(userFacingMessage(caught, "Unable to start."));
       setStarting(false);
     }
   }
 
-  // Only mentioned when a countdown will actually be visible. An attempt configured to hide it
-  // is meant not to make time salient, so advertising limits here would undo that.
-  const mentionTiming = intro.timedQuestionCount > 0 && !intro.countdownHidden;
-
   return (
-    <main className="app-shell">
-      <section className="card intro-card">
-        {blockProgress && (
-          <p className="block-progress intro-block">
-            Paper {blockProgress.index} of {blockProgress.total}
-          </p>
-        )}
-
+    <main className="app-shell centered-shell">
+      <Brand />
+      <section className="card intro-card" aria-labelledby="intro-title">
+        <h1 className="intro-title" id="intro-title">
+          Instructions
+        </h1>
         <ul className="intro-facts">
           <li>
-            {intro.totalQuestions} {intro.totalQuestions === 1 ? "question" : "questions"}, shown
-            one at a time.
+            {intro.overallTimeLimitSeconds === null ? (
+              <>There is no time limit for this assessment; you will have unlimited time.</>
+            ) : (
+              <>
+                You have {Math.round(intro.overallTimeLimitSeconds / 60)} minutes for the whole
+                set. When time runs out, all saved work is submitted automatically as-is.
+              </>
+            )}
           </li>
           <li>
-            Each answer is locked once submitted, and you cannot return to an earlier question.
+            {intro.totalQuestions} {intro.totalQuestions === 1 ? "question" : "questions"} in total.
+            Use the question overview to move between them at any time.
           </li>
-          {mentionTiming && (
-            <li>
-              Some questions show a soft time limit. Running over it is recorded, but nothing
-              cuts you off and nothing is taken away.
-            </li>
-          )}
-          {intro.overallTimeLimitSeconds !== null && (
-            <li>
-              You have {Math.round(intro.overallTimeLimitSeconds / 60)} minutes for the whole set.
-              When that runs out the assessment ends and anything unanswered is left unanswered.
-            </li>
-          )}
           <li>
-            {mentionTiming
-              ? "Timing begins when you press Start, so take as long as you need on this page."
-              : "Nothing begins until you press Start, so take as long as you need on this page."}
+            Your work saves automatically. You can skip a question and return to it before you
+            submit the assessment.
+          </li>
+          <li>
+            {proctored
+              ? "Submit the assessment when you are finished. The assessment clock has not started, so take as long as you need on this page. Next, you will record yourself beginning camera setup."
+              : "Submit the assessment when you are finished. Nothing begins until you press Start, so take as long as you need on this page."}
           </li>
         </ul>
 
@@ -87,7 +79,7 @@ export function AttemptIntroPage({
         )}
 
         <button className="primary intro-start" type="button" disabled={starting} onClick={start}>
-          {starting ? "Starting…" : "Start"}
+          {starting ? "Continuing…" : proctored ? "Continue to recording instructions" : "Start"}
         </button>
       </section>
     </main>
