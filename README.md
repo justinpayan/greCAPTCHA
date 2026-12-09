@@ -2,6 +2,9 @@
 
 Authors: Justin Payan*, Bálint Gyevnár*, Atoosa Kasirzadeh, Nihar B. Shah; (* equal contribution)
 
+The `main` branch holds information about the research article, the code for running the experiments in the research article, and the anonymized data from the article.
+If you want to see the source code for [www.grecaptcha.com](http://www.grecaptcha.com), you should look in the `public_version` branch.
+
 ## Summary
 
 greCAPTCHA is a manuscript-specific assessment tool. Researchers upload a
@@ -15,6 +18,7 @@ the participant during an assessment.
 
 This repository provides supplementary material for the [paper](https://www.cs.cmu.edu/~nihars/preprints/greCAPTCHA.pdf) with the same title as the repo.
 There are two primary artefacts:
+
 1. **Prototype greCAPTCHA:** A web application to host a prototype greCAPTCHA assessment that elicits evidence about whether claimed authors understand their own paper and could take responsibility for them. See below for setup.
 2. **Anonymized Participant Data:** An anonymized dataset of 31 participants' experience interacting with this system, found in the `data_anonymized/` folder.
 
@@ -119,7 +123,7 @@ review and export.
   blank, then free response) and by manuscript page second.
 - Warm-up questions are excluded from the overall score.
 - Fill-in-the-blank and multiple-choice items are graded deterministically;
-  free responses are graded in grouped model calls using their rubrics.
+free responses are graded in grouped model calls using their rubrics.
 - Questions, options, rubrics, feedback, and answers support LaTeX through
   KaTeX. Malformed math is shown as source text.
 ## Access and data
