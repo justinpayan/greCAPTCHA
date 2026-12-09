@@ -18,7 +18,7 @@ private saved sets and templates; participant links; per-account CSV export;
 and SQLite backups. Answer keys and account-only metadata are never sent to
 the participant during an assessment.
 
-The [paper](https://www.cs.cmu.edu/~nihars/preprints/greCAPTCHA.pdf) describes
+The [paper](https://arxiv.org/abs/2609.20481) describes
 how the assessment elicits evidence that claimed authors understand their
 manuscript and can take responsibility for it. The study’s anonymized data
 from 31 participants is available in [`data_anonymized/`](data_anonymized/).
