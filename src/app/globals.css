@@ -4831,6 +4831,71 @@ mark.evidence:focus-visible {
     margin: 0 0 3mm;
   }
 
+  /* Block flow lets source and answer tables continue across pages and repeat their headings. */
+  .print-page-paired:has(.print-extended-answer),
+  .print-page-paired:has(.print-extended-answer) > .print-question,
+  .print-page-paired:has(> .print-question-with-code),
+  .print-page-paired .print-question-with-code {
+    display: block;
+    min-height: 0;
+  }
+
+  .print-page-flow .print-question-with-code {
+    break-inside: auto;
+  }
+
+  .print-question-with-code .print-question-head,
+  .print-question-with-code .print-prompt {
+    break-after: avoid;
+  }
+
+  .print-code-excerpt {
+    width: 100%;
+    table-layout: fixed;
+    border-collapse: collapse;
+    margin-bottom: 3mm;
+    font-size: 9pt;
+    line-height: 1.35;
+  }
+
+  .print-code-excerpt th {
+    padding: 1mm 2mm;
+    border-bottom: 0.75pt solid #777;
+    text-align: left;
+    overflow-wrap: anywhere;
+  }
+
+  .print-code-excerpt tr {
+    break-inside: avoid;
+  }
+
+  .print-code-excerpt td {
+    vertical-align: top;
+    padding: 0 2mm;
+  }
+
+  .print-code-excerpt td code {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    tab-size: 4;
+  }
+
+  .print-code-excerpt .print-code-gutter {
+    width: 18mm;
+  }
+
+  .print-code-excerpt .print-code-line-number {
+    border-right: 0.5pt solid #aaa;
+    text-align: right;
+    font-family: monospace;
+  }
+
+  .print-code-note {
+    margin: 0 0 3mm;
+    font-size: 9pt;
+    font-style: italic;
+  }
+
   .print-options {
     display: grid;
     gap: 2mm;
@@ -4931,6 +4996,30 @@ mark.evidence:focus-visible {
     background-size: 100% 8mm;
     print-color-adjust: exact;
     -webkit-print-color-adjust: exact;
+  }
+
+  .print-extended-answer {
+    width: 100%;
+    border-collapse: collapse;
+  }
+
+  .print-extended-answer tr {
+    break-inside: avoid;
+  }
+
+  .print-extended-answer th,
+  .print-extended-answer td {
+    border: 0.75pt solid #aaa;
+  }
+
+  .print-extended-answer th {
+    padding: 1mm 2mm;
+    text-align: left;
+    font-size: 9pt;
+  }
+
+  .print-extended-answer td {
+    height: 8mm;
   }
 
   .print-key {

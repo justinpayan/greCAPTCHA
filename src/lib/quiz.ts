@@ -27,6 +27,7 @@ export function endpointOf(value: { endpoint?: string | null } | null | undefine
 
 /** Where in a codebase a question draws on: a file and a line range, both 1-based and inclusive. */
 export type SourceLocation = { path: string; startLine: number; endLine: number };
+export const MAX_SUPPORTING_SOURCE_LOCATIONS = 4;
 
 export const materialUploaders = ["creator", "taker"] as const;
 export const materialUploaderSchema = z.enum(materialUploaders);
@@ -438,6 +439,12 @@ const generatedBlankSchema = z.object({
   distractors: z.array(z.string().min(1)),
 });
 
+const supportingSourceLocationsSchema = z.array(z.object({
+  path: z.string(),
+  startLine: z.number().int().min(1),
+  endLine: z.number().int().min(1),
+}).nullable()).max(MAX_SUPPORTING_SOURCE_LOCATIONS).optional();
+
 export const generatedFillSetSchema = z.object({
   questions: z.array(
     z.object({
@@ -449,6 +456,7 @@ export const generatedFillSetSchema = z.object({
       path: z.string().optional(),
       startLine: z.number().int().min(1).optional(),
       endLine: z.number().int().min(1).optional(),
+      supportingSourceLocations: supportingSourceLocationsSchema,
       blanks: z.array(generatedBlankSchema).min(1),
     }),
   ),
@@ -483,6 +491,7 @@ export const generatedFreeResponseSetSchema = z.object({
       path: z.string().optional(),
       startLine: z.number().int().min(1).optional(),
       endLine: z.number().int().min(1).optional(),
+      supportingSourceLocations: supportingSourceLocationsSchema,
       rubric: modelWrittenRubricSchema,
     }),
   ),
@@ -501,6 +510,7 @@ export const generatedMultipleChoiceSetSchema = z.object({
       path: z.string().optional(),
       startLine: z.number().int().min(1).optional(),
       endLine: z.number().int().min(1).optional(),
+      supportingSourceLocations: supportingSourceLocationsSchema,
       answer: z.string().min(1),
       distractors: z.array(z.string().min(1)).min(1),
       rationale: z.string().min(1),
@@ -547,6 +557,7 @@ export const generatedFixedRubricSetSchema = z.object({
       path: z.string().optional(),
       startLine: z.number().int().min(1).optional(),
       endLine: z.number().int().min(1).optional(),
+      supportingSourceLocations: supportingSourceLocationsSchema,
     }),
   ),
 });
@@ -577,6 +588,7 @@ export type StoredFillQuestion = {
   sourcePage?: number;
   /** For a codebase: the file and lines the question draws on, when the generator reported them. */
   sourceLocation?: SourceLocation;
+  supportingSourceLocations?: (SourceLocation | null)[];
   segments: QuestionSegment[];
   choices: QuizChoice[];
   blanks: StoredBlank[];
@@ -615,6 +627,7 @@ export type StoredFreeResponseQuestion = {
   sourcePage?: number;
   /** For a codebase: the file and lines the question draws on, when the generator reported them. */
   sourceLocation?: SourceLocation;
+  supportingSourceLocations?: (SourceLocation | null)[];
   prompt: string;
   fixedPrompt?: FixedQuestionPrompt;
   rubric: Rubric;
@@ -640,6 +653,7 @@ export type StoredMultipleChoiceQuestion = {
   sourcePage?: number;
   /** For a codebase: the file and lines the question draws on, when the generator reported them. */
   sourceLocation?: SourceLocation;
+  supportingSourceLocations?: (SourceLocation | null)[];
   prompt: string;
   /** Already shuffled at generation, so every attempt on this set sees the same order. */
   options: QuizChoice[];
@@ -656,17 +670,17 @@ export type StoredQuestion =
 // `warmup` is stripped from every public shape. Telling the participant an item does not
 // count would undermine its use as a per-participant latency baseline (§3.2 F6); the review
 // screen labels warm-ups after scoring instead.
-export type PublicFillQuestion = Omit<StoredFillQuestion, "blanks" | "warmup" | "blockName" | "description"> & {
+export type PublicFillQuestion = Omit<StoredFillQuestion, "blanks" | "warmup" | "blockName" | "description" | "supportingSourceLocations"> & {
   blankIds: string[];
 };
 
 export type PublicFreeResponseQuestion = Omit<
   StoredFreeResponseQuestion,
-  "rubric" | "rubricSettings" | "warmup" | "blockName" | "description"
+  "rubric" | "rubricSettings" | "warmup" | "blockName" | "description" | "supportingSourceLocations"
 >;
 export type PublicMultipleChoiceQuestion = Omit<
   StoredMultipleChoiceQuestion,
-  "correctOptionId" | "rationale" | "warmup" | "blockName" | "description"
+  "correctOptionId" | "rationale" | "warmup" | "blockName" | "description" | "supportingSourceLocations"
 >;
 export type PublicQuestion =
   | PublicFillQuestion
@@ -1018,6 +1032,7 @@ export function prepareFillQuestions(
       description: question.description.trim(),
       sourcePage: question.page,
       sourceLocation: locationOf(question),
+      supportingSourceLocations: question.supportingSourceLocations,
       segments: parseSegments(question.prompt, new Set(ids)),
       choices: shuffled(choices),
       blanks,
@@ -1096,6 +1111,7 @@ export function prepareFreeResponseQuestions(
     description: question.description.trim(),
     sourcePage: question.page,
     sourceLocation: locationOf(question),
+    supportingSourceLocations: question.supportingSourceLocations,
     prompt: block.type === "fixed_free_response" ? block.prompt : question.prompt.trim(),
     ...(block.type === "fixed_free_response" ? { fixedPrompt: {} } : {}),
     rubric: question.rubric,
@@ -1174,6 +1190,7 @@ export function prepareFixedRubricQuestions(
     description: question.description.trim(),
     sourcePage: question.page,
     sourceLocation: locationOf(question),
+    supportingSourceLocations: question.supportingSourceLocations,
     ...(block.type === "fixed_free_response"
       ? { prompt: block.prompt, fixedPrompt: summary ? { gradingSummary: summary } : {} }
       : { prompt: question.prompt.trim() + (summary ? GRADING_SUMMARY_SEPARATOR + summary : "") }),
@@ -1231,6 +1248,7 @@ export function prepareMultipleChoiceQuestions(
       description: question.description.trim(),
       sourcePage: question.page,
       sourceLocation: locationOf(question),
+      supportingSourceLocations: question.supportingSourceLocations,
       prompt: question.prompt.trim(),
       options,
       correctOptionId: correctOption.id,
@@ -1251,7 +1269,7 @@ export function isWarmup(question: StoredQuestion): boolean {
 
 export function toPublicQuestion(question: StoredQuestion): PublicQuestion {
   if (question.type === "free_response") {
-    const { rubric: _r, rubricSettings: _settings, warmup: _w, blockName: _b, description: _d, ...publicQuestion } =
+    const { rubric: _r, rubricSettings: _settings, warmup: _w, blockName: _b, description: _d, supportingSourceLocations: _sources, ...publicQuestion } =
       question;
     return publicQuestion;
   }
@@ -1262,11 +1280,12 @@ export function toPublicQuestion(question: StoredQuestion): PublicQuestion {
       warmup: _warmup,
       blockName: _blockName,
       description: _description,
+      supportingSourceLocations: _sources,
       ...publicQuestion
     } = question;
     return publicQuestion;
   }
-  const { blanks, warmup: _w, blockName: _b, description: _d, ...publicQuestion } =
+  const { blanks, warmup: _w, blockName: _b, description: _d, supportingSourceLocations: _sources, ...publicQuestion } =
     question;
   return {
     ...publicQuestion,

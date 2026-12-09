@@ -72,6 +72,12 @@ setOpenRouterTransportForTests(async (input, init) => {
         path: "src/cart.py",
         startLine: 4,
         endLine: 6,
+        supportingSourceLocations: [
+          { path: "src/format.py", startLine: 1, endLine: 2 },
+          { path: "src/cart.py", startLine: 4, endLine: 6 },
+          { path: "src/format.py", startLine: 1, endLine: 2 },
+          { path: "missing.py", startLine: 1, endLine: 5 },
+        ],
         answer: "3",
         distractors: ["2"],
         rationale: "It sums the prices.",
@@ -129,6 +135,7 @@ describe("an assessment generated from a codebase", () => {
         "shop-main/src/cart.py": strToU8(
           "def apply_discount(price, pct):\n    return max(0, price - price * pct)\n\ndef total(prices):\n    s = sum(prices)\n    return s\n",
         ),
+        "shop-main/src/format.py": strToU8("def format_price(price):\n    return str(price)\n"),
         "shop-main/.env": strToU8("STRIPE_KEY=secret"),
         "shop-main/node_modules/x/index.js": strToU8("x"),
       }),
@@ -166,6 +173,11 @@ describe("an assessment generated from a codebase", () => {
       { path: "src/cart.py", startLine: 4, endLine: 6 },
       { path: "src/cart.py", startLine: 1, endLine: 2 },
     ]);
+    expect(stored[0].supportingSourceLocations).toEqual([
+      { path: "src/format.py", startLine: 1, endLine: 2 },
+      null,
+    ]);
+    expect(stored[1].supportingSourceLocations).toBeUndefined();
     expect(sentCode[0]).toContain('<file path="src/cart.py" lines="6">');
     expect(sentCode[0]).not.toContain("STRIPE_KEY");
     expect(sentPrompts[0]).toContain("I wrote src/cart.py.");
@@ -178,13 +190,14 @@ describe("an assessment generated from a codebase", () => {
     const view = await getAttemptState(attempt.attemptId);
     expect(view.attempt?.materialKind).toBe("code");
     expect(view.attempt?.question.sourceLocation).toEqual({ path: "src/cart.py", startLine: 4, endLine: 6 });
+    expect(view.attempt?.question).not.toHaveProperty("supportingSourceLocations");
 
     const params = { params: Promise.resolve({ id: attempt.attemptId }) };
     const codeResponse = await getCode(new Request("http://localhost/code"), params);
     expect(codeResponse.status).toBe(200);
     const code = (await codeResponse.json()) as { name: string; files: Array<{ path: string }> };
     expect(code.name).toBe("shop-main");
-    expect(code.files.map((file) => file.path)).toEqual(["src/cart.py"]);
+    expect(code.files.map((file) => file.path)).toEqual(["src/cart.py", "src/format.py"]);
     // The PDF route has nothing to serve for a codebase.
     expect((await getPdf(new Request("http://localhost/pdf"), params)).status).toBe(404);
 

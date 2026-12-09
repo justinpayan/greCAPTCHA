@@ -2,6 +2,9 @@ import { notFound } from "next/navigation";
 
 import { PrintableQuestionSet } from "@/components/printable-question-set";
 import { getQuestionSetOverview } from "@/lib/catalog";
+import { parseBundle } from "@/lib/code-bundle";
+import { readManuscript } from "@/lib/manuscripts";
+import { preparePrintCode } from "@/lib/print-code-excerpts";
 import { requireTestAdministrator } from "@/lib/session";
 
 export const metadata = { title: "Question set" };
@@ -21,5 +24,16 @@ export default async function QuestionSetPrintPage({
   });
   if (overview.items.length === 0) notFound();
 
-  return <PrintableQuestionSet overview={overview} withKey={key === "1"} />;
+  const withKey = key === "1";
+  let code;
+  if (overview.materialKind === "code" && !withKey) {
+    let bundle;
+    try {
+      bundle = parseBundle(readManuscript(overview.id, "code"));
+    } catch {
+      // Older sets may no longer have a readable upload. The paper still prints.
+    }
+    code = preparePrintCode(overview.items.map((item) => item.question), bundle);
+  }
+  return <PrintableQuestionSet overview={overview} withKey={withKey} code={code} />;
 }

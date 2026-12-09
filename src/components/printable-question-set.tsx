@@ -1,24 +1,66 @@
 "use client";
 
-import { Fragment } from "react";
+import { Fragment, type ReactNode } from "react";
 
 import { MathText } from "@/components/quiz/math-text";
 import { QuestionPrompt } from "@/components/quiz/question-prompt";
+import type { PrintQuestionCode } from "@/lib/print-code-excerpts";
 import { paginateForPrint } from "@/lib/print-layout";
 import { questionPdfSourceName } from "@/lib/question-pdf-filenames";
 import { printBlankNumbers, printChoiceLabel } from "@/lib/printed-question-labels";
 import type { QuestionSetOverview, QuestionSetOverviewItem, StoredQuestion } from "@/lib/quiz";
 
+// 31 ruled rows at 8 mm each give a full Letter page of writing space within print margins.
+const EXTENDED_ANSWER_ROWS = 31;
+
+function PrintedCode({ code, position }: { code: PrintQuestionCode; position: number }) {
+  return (
+    <div className="print-code">
+      {code.excerpts.map(({ path, startLine, endLine, lines }) => (
+        <table className="print-code-excerpt" key={JSON.stringify([path, startLine, endLine])}>
+          <colgroup>
+            <col className="print-code-gutter" />
+            <col />
+          </colgroup>
+          <thead>
+            <tr>
+              <th colSpan={2}>
+                Question {position} source · <code>{path}</code>
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {lines.map(({ number, text }) => (
+              <tr key={number}>
+                <td className="print-code-line-number">{number}</td>
+                <td><code>{text}</code></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ))}
+      {code.unavailable && (
+        <p className="print-code-note">Some source code for this question is unavailable.</p>
+      )}
+    </div>
+  );
+}
+
 function PrintedQuestion({
   item,
   withKey,
+  code,
+  extendedAnswer,
 }: {
   item: QuestionSetOverviewItem;
   withKey: boolean;
+  code?: PrintQuestionCode;
+  extendedAnswer: boolean;
 }) {
   const { question } = item;
+  const excerpts = code && <PrintedCode code={code} position={item.position} />;
   return (
-    <article className={`print-question print-${question.type}`}>
+    <article className={`print-question print-${question.type}${code?.excerpts.length ? " print-question-with-code" : ""}`}>
       <header className="print-question-head">
         <strong>Question {item.position}</strong>
         {item.warmup && <span>Warm-up · not scored</span>}
@@ -29,6 +71,7 @@ function PrintedQuestion({
           <p className="print-prompt">
             <QuestionPrompt text={question.prompt} />
           </p>
+          {excerpts}
           <ol className="print-options">
             {question.options.map((option, index) => (
               <li
@@ -55,13 +98,16 @@ function PrintedQuestion({
         </>
       )}
 
-      {question.type === "fill_blank" && <PrintedFill question={question} withKey={withKey} />}
+      {question.type === "fill_blank" && (
+        <PrintedFill question={question} withKey={withKey} excerpts={excerpts} />
+      )}
 
       {question.type === "free_response" && (
         <>
           <p className="print-prompt">
             <QuestionPrompt text={question.prompt} fixedPrompt={question.fixedPrompt} />
           </p>
+          {excerpts}
           {withKey ? (
             <div className="print-key">
               <strong>Rubric.</strong> <MathText text={question.rubric.summary} />
@@ -89,6 +135,17 @@ function PrintedQuestion({
                 </ul>
               )}
             </div>
+          ) : extendedAnswer ? (
+            <table className="print-extended-answer" aria-hidden="true">
+              <thead>
+                <tr><th>Answer for question {item.position}</th></tr>
+              </thead>
+              <tbody>
+                {Array.from({ length: EXTENDED_ANSWER_ROWS }, (_, index) => (
+                  <tr key={index}><td /></tr>
+                ))}
+              </tbody>
+            </table>
           ) : (
             <div className="print-answer-space" aria-hidden="true" />
           )}
@@ -101,9 +158,11 @@ function PrintedQuestion({
 function PrintedFill({
   question,
   withKey,
+  excerpts,
 }: {
   question: Extract<StoredQuestion, { type: "fill_blank" }>;
   withKey: boolean;
+  excerpts: ReactNode;
 }) {
   const numbers = printBlankNumbers(question);
   const answers = new Map(question.blanks.map((blank) => [blank.id, blank.answer]));
@@ -127,6 +186,7 @@ function PrintedFill({
           ),
         )}
       </p>
+      {excerpts}
       <div className="print-word-bank">
         <span className="print-word-bank-label">Word bank</span>
         <ul>
@@ -170,9 +230,11 @@ function PrintedFill({
 export function PrintableQuestionSet({
   overview,
   withKey,
+  code,
 }: {
   overview: Pick<QuestionSetOverview, "items" | "paperName" | "materialKind" | "testCode">;
   withKey: boolean;
+  code?: Record<string, PrintQuestionCode>;
 }) {
   const { items } = overview;
   const pages = paginateForPrint(items, withKey);
@@ -200,7 +262,13 @@ export function PrintableQuestionSet({
             </header>
           )}
           {page.items.map((item) => (
-            <PrintedQuestion key={item.questionId} item={item} withKey={withKey} />
+            <PrintedQuestion
+              key={item.questionId}
+              item={item}
+              withKey={withKey}
+              code={withKey ? undefined : code?.[item.questionId]}
+              extendedAnswer={overview.materialKind === "code"}
+            />
           ))}
         </section>
       ))}

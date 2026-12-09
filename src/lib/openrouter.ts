@@ -19,12 +19,14 @@ import {
   generatedFreeResponseSetSchema,
   generatedMultipleChoiceSetSchema,
   generationInstructions,
+  MAX_SUPPORTING_SOURCE_LOCATIONS,
   modelWrittenRubricSchema,
   validateModelRubricPoints,
   withoutGeneratedFixedRubricAdditions,
   type PdfEngine,
   type QuestionBlockConfig,
   type Rubric,
+  type SourceLocation,
   type StoredFreeResponseQuestion,
   type StoredQuestion,
 } from "@/lib/quiz";
@@ -551,11 +553,26 @@ function forCode(responseSchema: { name: string; strict: boolean; schema: object
   item.properties.path = { type: "string" };
   item.properties.startLine = { type: "integer", minimum: 1 };
   item.properties.endLine = { type: "integer", minimum: 1 };
+  item.properties.supportingSourceLocations = {
+    type: "array",
+    maxItems: MAX_SUPPORTING_SOURCE_LOCATIONS,
+    items: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        path: item.properties.path,
+        startLine: item.properties.startLine,
+        endLine: item.properties.endLine,
+      },
+      required: ["path", "startLine", "endLine"],
+    },
+  };
   item.required = [
     ...item.required.filter((key) => key !== "page"),
     "path",
     "startLine",
     "endLine",
+    "supportingSourceLocations",
   ];
   return clone;
 }
@@ -595,15 +612,34 @@ function keepDeclaredFiles<T extends { path?: string }>(
   return kept;
 }
 
-function resolveLocations<T extends { path?: string; startLine?: number; endLine?: number }>(
+function resolveLocations<T extends Partial<SourceLocation> & {
+  supportingSourceLocations?: (SourceLocation | null)[];
+}>(
   questions: T[],
   material: GenerationMaterial,
 ): T[] {
   if (material.kind !== "code") return questions;
   return questions.map((question) => {
-    const { path: _path, startLine: _start, endLine: _end, ...rest } = question;
+    const {
+      path: _path, startLine: _start, endLine: _end, supportingSourceLocations, ...rest
+    } = question;
     const location = resolveLocation(material.bundle, question);
-    return (location ? { ...rest, ...location } : rest) as T;
+    const seen = new Set([JSON.stringify(location)]);
+    const supporting = (supportingSourceLocations ?? []).flatMap((requested) => {
+      const resolved = requested && resolveLocation(material.bundle, requested);
+      // A missing range is retained as a placeholder so the paper can flag it.
+      const excerpt = resolved && resolved.startLine === requested?.startLine
+        && resolved.endLine === requested?.endLine ? resolved : null;
+      const key = JSON.stringify(excerpt);
+      if (seen.has(key)) return [];
+      seen.add(key);
+      return [excerpt];
+    });
+    return {
+      ...rest,
+      ...location,
+      ...(supporting.length ? { supportingSourceLocations: supporting } : {}),
+    } as T;
   });
 }
 
@@ -995,7 +1031,9 @@ ${generationInstructions(block)}
 
 For every question also supply a "description": one sentence, at most 25 words, naming what the question probes and which file and function, class, or module it draws on. It is read only by the researcher reviewing the item bank and is never shown to the person taking the assessment, so state the target plainly rather than hinting at it. Do not reveal the correct answer in the description.
 
-For every question also supply "path", "startLine", and "endLine": the file, copied exactly from its <file> element's path attribute, and the inclusive range of numbered lines the question draws on. If it spans several files, give the one most central to it. Keep the range tight: the function, block, or few statements concerned, not the whole file. The assessment presents questions in file and line order, so the participant moves through the codebase once rather than jumping between files.
+For every question also supply "path", "startLine", and "endLine": the primary file, copied exactly from its <file> element's path attribute, and the inclusive range of numbered lines the question draws on. The primary range determines the question's order and where the online participant can jump to the code.
+
+For the printed exam, supply "supportingSourceLocations": up to ${MAX_SUPPORTING_SOURCE_LOCATIONS} more objects with "path", "startLine", and "endLine", in reading order. Use separate ranges in the same file or in other files when a student needs those passages to answer. Use an empty array when the primary range is enough. Keep every excerpt tight: the relevant function, block, or statements. The paper includes only these excerpts with comments removed, so write questions that can be answered with that code alone.
 
 Spread the questions across the codebase. No two questions in this batch may draw on the same function, method, or class. Where the codebase is too small for that, make each question draw on a distinct behaviour, data path, or design decision rather than on the same code twice. Before returning, read your own descriptions back: if they name the same part of the code, replace a question rather than reword it. A set of questions that all land in one file measures understanding of one file.
 
