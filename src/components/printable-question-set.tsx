@@ -171,7 +171,7 @@ export function PrintableQuestionSet({
   overview,
   withKey,
 }: {
-  overview: Pick<QuestionSetOverview, "items" | "paperName" | "materialKind">;
+  overview: Pick<QuestionSetOverview, "items" | "paperName" | "materialKind" | "testCode">;
   withKey: boolean;
 }) {
   const { items } = overview;
@@ -185,6 +185,7 @@ export function PrintableQuestionSet({
               <div>
                 {withKey && <p className="print-eyebrow">Answer key</p>}
                 <h1>{questionPdfSourceName(overview).trim() || overview.paperName}</h1>
+                {overview.testCode && <p>Test code {overview.testCode}</p>}
                 <p className="print-meta">
                   {items.length} question{items.length === 1 ? "" : "s"}
                 </p>

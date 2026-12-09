@@ -3,7 +3,8 @@ import { z } from "zod";
 import { and, eq, sql } from "drizzle-orm";
 
 import { db } from "@/db";
-import { questionSets, studyTemplates } from "@/db/schema";
+import { questionSets, studyTemplates, testFolders } from "@/db/schema";
+import { type FolderSetup, ownedTestFolder } from "@/lib/test-folders";
 import { listQuestionSets } from "@/lib/catalog";
 import { enqueueGenerationJob } from "@/lib/jobs";
 import { validateOpenRouterKey } from "@/lib/openrouter";
@@ -30,6 +31,7 @@ import {
 } from "@/lib/quiz";
 import { getTemplate } from "@/lib/templates";
 import { publicErrorMessage } from "@/lib/user-facing-error";
+import { manuscriptLabel } from "@/lib/batch-manuscripts";
 
 export const runtime = "nodejs";
 export const maxDuration = 300;
@@ -93,12 +95,35 @@ export async function POST(request: Request) {
     assertSameOrigin(request);
     const user = await requireTestAdministrator();
     const form = await readUploadForm(request);
+    const folderId = z.uuid().optional().parse(form.get("folderId") ?? undefined);
+    const inputKey = folderId ? z.uuid().parse(form.get("inputKey")) : undefined;
+    const folder = folderId && db.select({ id: testFolders.id }).from(testFolders)
+      .where(eq(testFolders.id, folderId)).get() ? ownedTestFolder(folderId, user.id) : null;
+    if (folder) {
+      const endpoint = folder.setup.endpoint ?? "openrouter";
+      assertEndpointAllowed(user.username, endpoint);
+      const isCode = folder.setup.materialKind === "code";
+      const file = isCode
+        ? bundleUpload(await loadCodebase(readCodebaseSource(form), folder.setup.modelId, {
+            endpoint, apiKey: await requireOpenRouterCredential(user.id, endpoint),
+          }))
+        : await loadManuscript(readManuscriptSource(form));
+      const created = await enqueueGenerationJob(user.id, file, {
+        ...folder.setup,
+        folderId: folder.id,
+        setName: folderTestName(folder.name, file, isCode),
+      }, undefined, inputKey);
+      return NextResponse.json(created, { status: 202 });
+    }
 
     // The PDF is checked first, ahead of every other field. A manuscript that is too big is the
     // one problem the researcher has already spent an upload on, and hearing about a mis-set
     // block count instead would send them looking in the wrong place. A linked PDF is only
     // checked for shape here; it is downloaded once everything else has been validated.
     const materialKind = materialKindSchema.parse(form.get("materialKind") ?? "pdf");
+    if (folderId && !form.has("folderName")) {
+      throw new Error("Test folder not found.");
+    }
     const manuscript = materialKind === "pdf" ? readManuscriptSource(form) : null;
     const codebase = materialKind === "code" ? readCodebaseSource(form) : null;
 
@@ -121,7 +146,7 @@ export async function POST(request: Request) {
       }
     }
     const setName = String(form.get("name") ?? "").trim().slice(0, 120);
-    if (setName) {
+    if (setName && !folderId) {
       const [duplicateSet, duplicateTemplate] = await Promise.all([
         db
           .select({ id: questionSets.id })
@@ -186,11 +211,10 @@ export async function POST(request: Request) {
     } else {
       file = await loadManuscript(manuscript!);
     }
-    const created = await enqueueGenerationJob(user.id, file, {
+    const setup: FolderSetup = {
       materialKind,
       endpoint,
-      setName,
-      sourceTemplateId,
+      sourceTemplateId: folderId ? null : sourceTemplateId,
       apiKeyPayer,
       materialUploader,
       credentialOwnerUserId: user.id,
@@ -202,7 +226,20 @@ export async function POST(request: Request) {
       gradingInstructions,
       blocks,
       takerAllowlist,
-    }, apiKey);
+    };
+    const folderName = String(form.get("folderName") ?? "").trim().slice(0, 100) ||
+      (materialKind === "code" ? "Codebase batch" : "Report batch");
+    if (folderId) {
+      db.insert(testFolders).values({
+        id: folderId, ownerUserId: user.id, name: folderName,
+        setupJson: JSON.stringify(setup), createdAt: new Date().toISOString(),
+      }).onConflictDoNothing().run();
+      ownedTestFolder(folderId, user.id);
+    }
+    const created = await enqueueGenerationJob(user.id, file, {
+      ...setup, folderId,
+      setName: folderId ? folderTestName(folderName, file, materialKind === "code") : setName,
+    }, apiKey, inputKey);
     return NextResponse.json(created, { status: 202 });
   } catch (error) {
     // 413 for a size refusal, so a caller that is not this app's own form can tell an upload
@@ -211,4 +248,9 @@ export async function POST(request: Request) {
       error instanceof UploadTooLargeError || error instanceof ManuscriptTooLargeError ? 413 : 400;
     return NextResponse.json(errorResponseBody(error, "Question generation failed."), { status });
   }
+}
+
+function folderTestName(folderName: string, file: File, isCode: boolean) {
+  const title = isCode ? file.name.replace(/\.zip$/i, "") : manuscriptLabel({ file });
+  return `${folderName} — ${title}`.slice(0, 120);
 }

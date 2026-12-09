@@ -3,8 +3,8 @@ import { cookies } from "next/headers";
 import { ownedPortableAttempt } from "@/lib/attempt-portability";
 import { attemptReportTitle } from "@/lib/attempt-report-title";
 import { SESSION_COOKIE } from "@/lib/auth";
-import { sanitizePdfFilenameStem } from "@/lib/question-pdf-filenames";
-import { renderPrintPdfs } from "@/lib/question-pdf-renderer";
+import { sanitizePdfFilenameStem } from "@/lib/pdf-filenames";
+import { renderAttemptReportPdfs } from "@/lib/attempt-report-pdf";
 import { requireTestAdministrator } from "@/lib/session";
 import { publicErrorMessage } from "@/lib/user-facing-error";
 
@@ -23,14 +23,12 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
     if (!cookie) throw new Error("Not authorised.");
 
     try {
-      const encodedId = encodeURIComponent(id);
       const filename = (sanitizePdfFilenameStem(attemptReportTitle(set)) || "attempt") + "_report.pdf";
       const encodedFilename = encodeURIComponent(filename.toWellFormed()).replace(/['()*]/g, (character) =>
         "%" + character.charCodeAt(0).toString(16).toUpperCase(),
       );
-      const [pdf] = await renderPrintPdfs(
-        [`/attempt/${encodedId}/report/print`],
-        ".attempt-print-report .neutral-result",
+      const [pdf] = await renderAttemptReportPdfs(
+        [id],
         SESSION_COOKIE + "=" + encodeURIComponent(cookie.value),
         request.signal,
       );

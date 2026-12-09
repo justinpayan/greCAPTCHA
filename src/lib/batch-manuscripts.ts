@@ -7,9 +7,6 @@ import { MAX_PDF_BYTES, MAX_ZIP_BYTES, pdfTooLargeMessage, zipTooLargeMessage } 
  * single-manuscript endpoints, so every server check, limit, and job queue applies unchanged.
  */
 
-/** Enough for a course or a review cycle, while keeping one click from queueing a flood of jobs. */
-export const MAX_BATCH_MANUSCRIPTS = 20;
-
 export type BatchManuscript =
   | { kind: "file"; label: string; file: File }
   | { kind: "link"; label: string; url: string }
@@ -54,11 +51,6 @@ function readBatchCodebases(form: FormData): BatchManuscript[] {
     : [...new Set(links)].map((url) => ({ kind: "repo", label: repositoryLabel(url), url }));
 
   if (items.length === 0) throw new Error("Choose at least one codebase ZIP, or link to a repository.");
-  if (items.length > MAX_BATCH_MANUSCRIPTS) {
-    throw new Error(
-      `A batch may contain at most ${MAX_BATCH_MANUSCRIPTS} codebases; you added ${items.length}.`,
-    );
-  }
   for (const item of items) {
     if (item.kind !== "zip") continue;
     if (!item.file.name.toLowerCase().endsWith(".zip")) {
@@ -101,11 +93,6 @@ export function readBatchManuscripts(form: FormData): BatchManuscript[] {
     : [...new Set(links)].map((url) => ({ kind: "link", label: manuscriptLabel({ url }), url }));
 
   if (items.length === 0) throw new Error("Choose at least one PDF manuscript, or link to one.");
-  if (items.length > MAX_BATCH_MANUSCRIPTS) {
-    throw new Error(
-      `A batch may contain at most ${MAX_BATCH_MANUSCRIPTS} manuscripts; you added ${items.length}.`,
-    );
-  }
   for (const item of items) {
     if (item.kind !== "file") continue;
     if (item.file.type !== "application/pdf" && !item.file.name.toLowerCase().endsWith(".pdf")) {
@@ -116,6 +103,16 @@ export function readBatchManuscripts(form: FormData): BatchManuscript[] {
     }
   }
   return items;
+}
+
+export function setBatchMaterial(form: FormData, item: BatchManuscript, repoToken?: FormDataEntryValue | null) {
+  if (item.kind === "file") form.set("paper", item.file, item.file.name);
+  else if (item.kind === "link") form.set("paperUrl", item.url);
+  else if (item.kind === "zip") form.set("codebase", item.file, item.file.name);
+  else {
+    form.set("repoUrl", item.url);
+    if (typeof repoToken === "string" && repoToken.trim()) form.set("repoToken", repoToken.trim());
+  }
 }
 
 /**

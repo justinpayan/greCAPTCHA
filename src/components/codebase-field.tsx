@@ -4,7 +4,6 @@ import { useRef, useState } from "react";
 
 import { CodeScopePicker, type ListedCodeFile } from "@/components/code-scope-picker";
 import { FieldHint } from "@/components/field-hint";
-import { MAX_BATCH_MANUSCRIPTS } from "@/lib/batch-manuscripts";
 import { MAX_ZIP_BYTES, MAX_ZIP_LABEL, zipTooLargeMessage } from "@/lib/uploads";
 import { userFacingMessage } from "@/lib/user-facing-error";
 
@@ -123,10 +122,10 @@ export function CodebaseField({
   const hint =
     source === "zip"
       ? batch
-        ? `Up to ${MAX_BATCH_MANUSCRIPTS} ZIPs, each up to ${MAX_ZIP_LABEL}. Each becomes its own test with its own link. Dependencies, build output, binary files, and files holding secrets (such as .env files and private keys) are left out before anything is sent to the model.`
+        ? `Select ZIPs up to ${MAX_ZIP_LABEL} each. Each codebase gets its own test. Dependencies, build output, binary files, and files holding secrets (such as .env files and private keys) are left out before anything is sent to the model.`
         : `A ZIP of the repository, up to ${MAX_ZIP_LABEL}. Dependencies, build output, binary files, and files holding secrets (such as .env files and private keys) are left out before anything is sent to the model.`
       : batch
-        ? `One GitHub or GitLab repository link per line, up to ${MAX_BATCH_MANUSCRIPTS}. Each becomes its own test with its own link, downloaded when you submit and pinned to the commit it was taken from.`
+        ? "One GitHub or GitLab repository link per line. Each repository gets its own test. Downloads are pinned to the commit they were taken from."
         : "A GitHub or GitLab repository, or a link to one of its branches, tags, or commits. The code is downloaded when you submit and pinned to the commit it was taken from.";
 
   return (

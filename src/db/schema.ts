@@ -74,6 +74,15 @@ export const openRouterCredentials = sqliteTable(
   ],
 );
 
+export const testFolders = sqliteTable("test_folders", {
+  id: text("id").primaryKey(),
+  ownerUserId: text("owner_user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  name: text("name").notNull(),
+  setupJson: text("setup_json").notNull(),
+  rubricVersion: integer("rubric_version").notNull().default(0),
+  createdAt: text("created_at").notNull(),
+}, (table) => [index("test_folders_owner_idx").on(table.ownerUserId)]);
+
 export const jobs = sqliteTable(
   "jobs",
   {
@@ -87,6 +96,8 @@ export const jobs = sqliteTable(
     resultJson: text("result_json"),
     error: text("error"),
     attemptId: text("attempt_id"),
+    folderId: text("folder_id").references(() => testFolders.id, { onDelete: "cascade" }),
+    inputKey: text("input_key"),
     progressCurrent: integer("progress_current").notNull().default(0),
     progressTotal: integer("progress_total").notNull().default(1),
     runCount: integer("run_count").notNull().default(0),
@@ -99,6 +110,7 @@ export const jobs = sqliteTable(
     index("jobs_status_created_idx").on(table.status, table.createdAt),
     index("jobs_owner_created_idx").on(table.ownerUserId, table.createdAt),
     index("jobs_attempt_idx").on(table.attemptId),
+    uniqueIndex("jobs_folder_input_unique").on(table.folderId, table.type, table.inputKey),
     uniqueIndex("jobs_one_active_generation")
       .on(table.ownerUserId)
       .where(sql`${table.type} = 'generation' AND ${table.status} IN ('queued', 'running')`),
@@ -174,6 +186,7 @@ export const questionSets = sqliteTable(
     sourceTemplateId: text("source_template_id").references(() => studyTemplates.id, {
       onDelete: "set null",
     }),
+    folderId: text("folder_id").references(() => testFolders.id, { onDelete: "restrict" }),
     apiKeyPayer: text("api_key_payer").notNull().default("creator"),
     materialUploader: text("material_uploader").notNull().default("creator"),
     /** "pdf" for a manuscript, "code" for a codebase; decides how the stored material is read. */
@@ -207,9 +220,18 @@ export const questionSets = sqliteTable(
   (table) => [
     index("question_sets_owner_idx").on(table.ownerUserId),
     index("question_sets_source_template_idx").on(table.sourceTemplateId),
+    index("question_sets_folder_idx").on(table.folderId),
     uniqueIndex("question_sets_share_token_unique").on(table.shareToken),
   ],
 );
+
+export const folderQuestionRubrics = sqliteTable("folder_question_rubrics", {
+  questionSetId: text("question_set_id").notNull().references(() => questionSets.id, { onDelete: "cascade" }),
+  questionId: text("question_id").notNull(),
+  revision: integer("revision").notNull(),
+  rubricVersion: integer("rubric_version").notNull(),
+  rubricJson: text("rubric_json").notNull(),
+}, (table) => [primaryKey({ columns: [table.questionSetId, table.questionId, table.revision, table.rubricVersion] })]);
 
 export const questionSetRevisions = sqliteTable("question_set_revisions", {
   questionSetId: text("question_set_id").notNull()

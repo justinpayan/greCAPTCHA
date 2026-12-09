@@ -2,13 +2,15 @@ import "server-only";
 
 import fs from "node:fs";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
-import { and, asc, count, desc, eq, inArray, isNull, lt } from "drizzle-orm";
+import { createHash, randomUUID } from "node:crypto";
+import { and, asc, count, desc, eq, inArray, isNull, lt, sql } from "drizzle-orm";
 
 import { db, databaseFile } from "@/db";
-import { attempts, conferenceSubmissions, jobs, questionSets } from "@/db/schema";
+import { attempts, conferenceSubmissions, jobs, questionSets, testFolders } from "@/db/schema";
 import { queueFileDeletions, runFileCleanup } from "@/lib/account-deletion";
-import { executeAttemptOcr, PermanentScanError, type AttemptOcrPayload } from "@/lib/attempt-ocr";
+import { executeAttemptOcr, PermanentScanError, type AttemptOcrPayload, type ScanImportResult } from "@/lib/attempt-ocr";
+import { executeFolderScan } from "@/lib/folder-scan";
+import { applyFolderRubrics, type FolderRubricSnapshot } from "@/lib/folder-rubrics";
 import { writeEncryptedFile } from "@/lib/data-encryption";
 import { executeGeneration, type GenerationJobPayload } from "@/lib/generation";
 import { deleteManuscript } from "@/lib/manuscripts";
@@ -28,7 +30,7 @@ import {
 } from "@/lib/openrouter-credentials";
 import { decodeJobError, encodeJobError } from "@/lib/openrouter-errors";
 import { publicErrorMessage } from "@/lib/user-facing-error";
-import { type AssessmentResult, endpointOf } from "@/lib/quiz";
+import { type AssessmentResult, endpointOf, type StoredQuestion } from "@/lib/quiz";
 
 /** The endpoint of the set an attempt belongs to, whose stored key grades it. */
 export function attemptEndpoint(attemptId: string): string {
@@ -44,6 +46,30 @@ export function attemptEndpoint(attemptId: string): string {
 const ACTIVE_STATUSES = ["queued", "running"];
 const MAX_RUNS = 3;
 const LEASE_MS = 30 * 60 * 1000;
+const GENERATION_TYPES = ["generation", "folder_generation"];
+
+type FolderRubricJobPayload = {
+  questionSetId: string;
+  questionRevision: number;
+  credentialOwnerUserId: string;
+  snapshot: FolderRubricSnapshot;
+};
+
+/** Called in the transaction that publishes the new folder rubric version. */
+export function queueFolderRubricJobs(folderId: string, ownerUserId: string, snapshot: FolderRubricSnapshot) {
+  const sets = db.select({ id: questionSets.id, revision: questionSets.questionRevision }).from(questionSets)
+    .where(and(eq(questionSets.folderId, folderId), eq(questionSets.ownerUserId, ownerUserId))).all();
+  for (const set of sets) {
+    const payload: FolderRubricJobPayload = {
+      questionSetId: set.id, questionRevision: set.revision, credentialOwnerUserId: ownerUserId, snapshot,
+    };
+    db.insert(jobs).values({
+      id: randomUUID(), ownerUserId, folderId, type: "folder_rubric",
+      payloadJson: JSON.stringify(payload), createdAt: new Date().toISOString(),
+    }).run();
+  }
+  queueMicrotask(() => void tick());
+}
 let running = 0;
 let ticking = false;
 let workerStarted = false;
@@ -62,29 +88,10 @@ export async function enqueueGenerationJob(
   file: { name: string; arrayBuffer(): Promise<ArrayBuffer> },
   input: Omit<GenerationJobPayload, "questionSetId" | "filePath" | "fileName">,
   apiKey?: string,
+  inputKey?: string,
 ) {
   const questionSetOwnerUserId = input.questionSetOwnerUserId ?? ownerUserId;
-  const setLimit = Math.max(1, Number(process.env.MAX_SETS_PER_ACCOUNT ?? "100"));
-  const existingSets = await db
-    .select({ total: count() })
-    .from(questionSets)
-    .where(eq(questionSets.ownerUserId, questionSetOwnerUserId))
-    .get();
-  if ((existingSets?.total ?? 0) >= setLimit) {
-    throw new Error(`Your account has reached its limit of ${setLimit} saved sets.`);
-  }
-  const active = await db
-    .select({ id: jobs.id })
-    .from(jobs)
-    .where(
-      and(
-        eq(jobs.ownerUserId, ownerUserId),
-        eq(jobs.type, "generation"),
-        inArray(jobs.status, ACTIVE_STATUSES),
-      ),
-    )
-    .get();
-  if (active) throw new Error("You already have a question set being generated.");
+  const type = input.folderId ? "folder_generation" : "generation";
 
   const id = randomUUID();
   const root = uploadRoot();
@@ -102,18 +109,49 @@ export async function enqueueGenerationJob(
     fileName: file.name,
   };
   try {
-    await db.insert(jobs).values({
-      id,
-      ownerUserId,
-      type: "generation",
-      status: "queued",
-      payloadJson: JSON.stringify(payload),
-      progressTotal: Math.max(payload.blocks.length, 1),
-      createdAt: new Date().toISOString(),
-    });
+    const jobId = db.transaction((tx) => {
+      if (input.folderId) {
+        const folder = tx.select().from(testFolders).where(and(
+          eq(testFolders.id, input.folderId), eq(testFolders.ownerUserId, ownerUserId),
+        )).get();
+        if (!folder) throw new Error("Test folder not found.");
+        Object.assign(payload, JSON.parse(folder.setupJson));
+        if (inputKey) {
+          const prior = tx.select({ id: jobs.id }).from(jobs).where(and(
+            eq(jobs.folderId, input.folderId), eq(jobs.type, type), eq(jobs.inputKey, inputKey),
+          )).get();
+          if (prior) return prior.id;
+        }
+        // Pick one name under the same write lock that reserves the generation slot.
+        const names = new Set(tx.select({ name: questionSets.name }).from(questionSets)
+          .where(eq(questionSets.ownerUserId, ownerUserId)).all().map(({ name }) => name?.toLowerCase()));
+        for (const row of tx.select({ payload: jobs.payloadJson }).from(jobs)
+          .where(and(eq(jobs.ownerUserId, ownerUserId), inArray(jobs.type, GENERATION_TYPES),
+            inArray(jobs.status, [...ACTIVE_STATUSES, "failed"]))).all()) {
+          const name = (JSON.parse(row.payload) as GenerationJobPayload).setName;
+          if (name) names.add(name.toLowerCase());
+        }
+        const base = payload.setName.slice(0, 108);
+        for (let number = 2; names.has(payload.setName.toLowerCase()); number++) {
+          payload.setName = `${base} (${number})`;
+        }
+      }
+      assertGenerationCapacity(questionSetOwnerUserId);
+      tx.insert(jobs).values({
+        id, ownerUserId, type, folderId: input.folderId, inputKey,
+        status: "queued", payloadJson: JSON.stringify(payload),
+        progressTotal: Math.max(payload.blocks.length, 1),
+        createdAt: new Date().toISOString(),
+      }).run();
+      return id;
+    }, { behavior: "immediate" });
+    if (jobId !== id) {
+      fs.rmSync(filePath, { force: true });
+      return { jobId };
+    }
   } catch (error) {
     fs.rmSync(filePath, { force: true });
-    if (error instanceof Error && /jobs_one_active_generation|unique/i.test(error.message)) {
+    if (type === "generation" && error instanceof Error && /jobs_one_active_generation|unique/i.test(error.message)) {
       throw new Error("You already have a question set being generated.");
     }
     throw error;
@@ -123,14 +161,31 @@ export async function enqueueGenerationJob(
   return { jobId: id };
 }
 
+/** Call under the writer lock so queued tests reserve their own saved-set slots. */
+function assertGenerationCapacity(ownerUserId: string) {
+  const configured = Number(process.env.MAX_SETS_PER_ACCOUNT ?? "1000");
+  const limit = Number.isSafeInteger(configured) && configured > 0 ? configured : 1000;
+  const saved = db.select({ total: count() }).from(questionSets)
+    .where(eq(questionSets.ownerUserId, ownerUserId)).get()?.total ?? 0;
+  const reserved = db.select({ total: count() }).from(jobs).where(and(
+    inArray(jobs.type, GENERATION_TYPES), inArray(jobs.status, ACTIVE_STATUSES),
+    sql`coalesce(json_extract(${jobs.payloadJson}, '$.questionSetOwnerUserId'), ${jobs.ownerUserId}) = ${ownerUserId}`,
+    sql`not exists (select 1 from question_sets where id = json_extract(${jobs.payloadJson}, '$.questionSetId'))`,
+  )).get()?.total ?? 0;
+  if (saved + reserved >= limit) {
+    throw new Error(`Your account has reached its limit of ${limit} saved sets, including queued tests.`);
+  }
+}
+
 export async function enqueueGradingJob(
   attemptId: string,
   credential: { apiKey?: string; credentialOwnerUserId?: string; conferenceCredentialId?: string },
-  { regrade = false } = {},
+  { regrade = false, folder }: { regrade?: boolean; folder?: { id: string; rubric: FolderRubricSnapshot } } = {},
 ) {
   const row = await db
     .select({
       ownerUserId: questionSets.ownerUserId,
+      folderId: questionSets.folderId,
       status: attempts.status,
       gradingJson: attempts.gradingJson,
       takerUsername: attempts.takerUsername,
@@ -141,6 +196,7 @@ export async function enqueueGradingJob(
     .where(eq(attempts.id, attemptId))
     .get();
   if (!row) throw new Error("Attempt not found.");
+  if (folder && row.folderId !== folder.id) throw new Error("Attempt not found in this folder.");
   if (regrade && row.status !== "graded") throw new Error("Only graded attempts can be regraded.");
   if (!regrade && row.status === "graded" && row.gradingJson) {
     const result = JSON.parse(row.gradingJson) as AssessmentResult;
@@ -172,6 +228,7 @@ export async function enqueueGradingJob(
     await db.insert(jobs).values({
       id,
       ownerUserId: row.ownerUserId,
+      folderId: folder?.id,
       type: "grading",
       status: "queued",
       payloadJson: JSON.stringify({
@@ -179,6 +236,7 @@ export async function enqueueGradingJob(
         credentialOwnerUserId: credential.credentialOwnerUserId,
         conferenceCredentialId: credential.conferenceCredentialId,
         ...(regrade ? { regrade } : {}),
+        ...(folder ? { folderRubric: folder.rubric } : {}),
       }),
       attemptId,
       createdAt: new Date().toISOString(),
@@ -206,24 +264,40 @@ export async function enqueueGradingJob(
   return { jobId: id, status: "queued" };
 }
 
-export function enqueueAttemptScan(ownerUserId: string, questionSetId: string, questionRevision: number, bytes: Buffer, participantLabel?: string) {
+export function enqueueAttemptScan(
+  ownerUserId: string, questionSetId: string, questionRevision: number, bytes: Buffer, participantLabel?: string,
+  folder?: { id: string; scanName: string },
+) {
   const jobId = randomUUID();
   const root = uploadRoot();
   fs.mkdirSync(root, { recursive: true });
   const filePath = path.join(root, `${jobId}.pdf`);
   const payload: AttemptOcrPayload = {
     questionSetId, questionRevision, attemptId: randomUUID(), filePath, participantLabel, credentialOwnerUserId: ownerUserId,
+    folderId: folder?.id, scanName: folder?.scanName,
   };
+  const inputKey = folder ? createHash("sha256").update(bytes).digest("hex") : undefined;
   try {
     writeEncryptedFile(filePath, bytes, "job-upload");
-    db.insert(jobs).values({
+    const inserted = db.insert(jobs).values({
       id: jobId,
       ownerUserId,
       type: "attempt_ocr",
+      folderId: folder?.id,
+      inputKey,
       payloadJson: JSON.stringify(payload),
       attemptId: payload.attemptId,
       createdAt: new Date().toISOString(),
-    }).run();
+    }).onConflictDoNothing().run();
+    if (!inserted.changes) {
+      fs.rmSync(filePath, { force: true });
+      const existing = db.select({ jobId: jobs.id }).from(jobs).where(and(
+        eq(jobs.ownerUserId, ownerUserId), eq(jobs.folderId, folder!.id),
+        eq(jobs.type, "attempt_ocr"), eq(jobs.inputKey, inputKey!),
+      )).get();
+      if (existing) return existing;
+      throw new Error("The scan upload could not be saved. Try again.");
+    }
   } catch (error) {
     fs.rmSync(filePath, { force: true });
     throw error;
@@ -302,8 +376,8 @@ export async function retryOwnedJob(id: string, ownerUserId: string, apiKey?: st
     .where(and(eq(jobs.id, id), eq(jobs.ownerUserId, ownerUserId), eq(jobs.status, "failed")))
     .get();
   if (!job) throw new Error("Retryable job not found.");
-  if (job.type === "attempt_ocr") throw new Error("Upload the scan again to restart transcription.");
-  if (job.type === "generation") {
+  if (job.type === "attempt_ocr" && !job.folderId) throw new Error("Upload the scan again to restart transcription.");
+  if (GENERATION_TYPES.includes(job.type)) {
     const payload = JSON.parse(job.payloadJson) as GenerationJobPayload;
     if (!fs.existsSync(payload.filePath)) {
       throw new Error("The uploaded PDF is no longer available. Start generation again.");
@@ -312,19 +386,17 @@ export async function retryOwnedJob(id: string, ownerUserId: string, apiKey?: st
       apiKey = await requireOpenRouterCredential(payload.credentialOwnerUserId, endpointOf(payload));
     }
   }
-  if (!apiKey) throw new Error("Supply an OpenRouter key to retry this job.");
-  registerJobKey(id, apiKey);
-  await db
-    .update(jobs)
-    .set({
-      status: "queued",
-      error: null,
-      runCount: 0,
-      leaseUntil: null,
-      completedAt: null,
-    })
-    .where(eq(jobs.id, id))
-    .run();
+  if (!apiKey && !job.folderId) throw new Error("Supply an OpenRouter key to retry this job.");
+  if (apiKey) registerJobKey(id, apiKey);
+  db.transaction(() => {
+    if (GENERATION_TYPES.includes(job.type)) {
+      const payload = JSON.parse(job.payloadJson) as GenerationJobPayload;
+      assertGenerationCapacity(payload.questionSetOwnerUserId ?? ownerUserId);
+    }
+    db.update(jobs).set({
+      status: "queued", error: null, runCount: 0, leaseUntil: null, completedAt: null,
+    }).where(and(eq(jobs.id, id), eq(jobs.status, "failed"))).run();
+  }, { behavior: "immediate" });
   void tick();
   return { jobId: id, status: "queued" };
 }
@@ -431,7 +503,7 @@ async function executeJob(job: typeof jobs.$inferSelect & { runCount: number }) 
   heartbeat.unref();
   try {
     let result: unknown;
-    if (job.type === "generation") {
+    if (GENERATION_TYPES.includes(job.type)) {
       const payload = JSON.parse(job.payloadJson) as GenerationJobPayload;
       const apiKey = payload.conferenceCredentialId
         ? requireConferenceCredential(payload.conferenceCredentialId)
@@ -446,12 +518,26 @@ async function executeJob(job: typeof jobs.$inferSelect & { runCount: number }) 
           .run();
       }, job.id);
       fs.rmSync(payload.filePath, { force: true });
+    } else if (job.type === "folder_rubric") {
+      const payload = JSON.parse(job.payloadJson) as FolderRubricJobPayload;
+      const set = db.select().from(questionSets).where(and(
+        eq(questionSets.id, payload.questionSetId), eq(questionSets.folderId, job.folderId!),
+        eq(questionSets.ownerUserId, job.ownerUserId),
+      )).get();
+      if (!set) throw new Error("Test not found in this folder.");
+      if (set.questionRevision === payload.questionRevision) {
+        const questions = JSON.parse(set.questionsJson) as StoredQuestion[];
+        await applyFolderRubrics(payload.snapshot, set, set.questionRevision, questions,
+          () => requireOpenRouterCredential(job.ownerUserId, endpointOf(set)));
+      }
+      result = { questionSetId: set.id };
     } else if (job.type === "grading") {
-      const { attemptId, credentialOwnerUserId, conferenceCredentialId, regrade } = JSON.parse(job.payloadJson) as {
+      const { attemptId, credentialOwnerUserId, conferenceCredentialId, regrade, folderRubric } = JSON.parse(job.payloadJson) as {
         attemptId: string;
         credentialOwnerUserId?: string;
         conferenceCredentialId?: string;
         regrade?: boolean;
+        folderRubric?: FolderRubricSnapshot;
       };
       const getKey = async () => conferenceCredentialId
         ? requireConferenceCredential(conferenceCredentialId)
@@ -460,12 +546,14 @@ async function executeJob(job: typeof jobs.$inferSelect & { runCount: number }) 
         : requireJobKey(job.id);
       const { ensureGraded } = await import("@/lib/grading");
       result = await ensureGraded(attemptId, regrade ? getKey : await getKey(), {
-        regrade,
+        regrade, folderRubric,
         canCommit: () => Boolean(db.select({ id: jobs.id }).from(jobs).where(currentRun).get()),
       });
       if (conferenceCredentialId) deleteConferenceCredential(conferenceCredentialId);
     } else if (scan) {
-      result = await executeAttemptOcr(job.id, job.runCount, scan);
+      result = scan.folderId
+        ? await executeFolderScan(job.id, job.runCount, scan)
+        : await executeAttemptOcr(job.id, job.runCount, scan);
     } else {
       throw new Error("Unknown job type.");
     }
@@ -477,11 +565,13 @@ async function executeJob(job: typeof jobs.$inferSelect & { runCount: number }) 
       const written = tx.update(jobs).set({
         status: "completed",
         resultJson: JSON.stringify(result),
-        progressCurrent: job.type === "generation" ? job.progressTotal : 1,
+        progressCurrent: GENERATION_TYPES.includes(job.type) ? job.progressTotal : 1,
         completedAt: new Date().toISOString(),
         leaseUntil: null,
       }).where(currentRun).run();
-      if (written.changes && scan) queueFileDeletions([scan.filePath]);
+      if (written.changes && scan && (!scan.folderId || "attemptId" in (result as ScanImportResult))) {
+        queueFileDeletions([scan.filePath]);
+      }
     });
     if (scan) runFileCleanup();
     deleteJobKey(job.id);
@@ -494,17 +584,19 @@ async function executeJob(job: typeof jobs.$inferSelect & { runCount: number }) 
     // of malformed model output, a database error) is replaced by a plain explanation.
     const message = publicErrorMessage(
       error,
-      job.type === "generation"
+      GENERATION_TYPES.includes(job.type)
         ? "Question generation failed. The model's response could not be used; run it again or choose a different model."
         : scan
           ? "Scan transcription failed. Upload a clear PDF or import a JSON attempt."
-          : "Grading failed. The model's response could not be used; run the evaluation again.",
+          : job.type === "folder_rubric"
+            ? "Rubric generation failed. Retry or update the folder rubric instructions."
+            : "Grading failed. The model's response could not be used; run the evaluation again.",
     );
     const interrupted = error instanceof JobKeyUnavailableError;
     const retry = !interrupted && !(error instanceof PermanentScanError) && job.runCount < MAX_RUNS;
     if (!retry && !interrupted && job.type === "generation") {
       const payload = JSON.parse(job.payloadJson) as GenerationJobPayload;
-      fs.rmSync(payload.filePath, { force: true });
+      if (!payload.folderId) fs.rmSync(payload.filePath, { force: true });
       deleteManuscript(payload.questionSetId);
     }
     db.transaction((tx) => {
@@ -514,7 +606,7 @@ async function executeJob(job: typeof jobs.$inferSelect & { runCount: number }) 
         leaseUntil: null,
         completedAt: retry ? null : new Date().toISOString(),
       }).where(currentRun).run();
-      if (written.changes && scan && !retry) queueFileDeletions([scan.filePath]);
+      if (written.changes && scan && !scan.folderId && !retry) queueFileDeletions([scan.filePath]);
     });
     if (scan && !retry) runFileCleanup();
     if (!retry) deleteJobKey(job.id);
@@ -544,6 +636,10 @@ async function tick() {
   } finally {
     ticking = false;
   }
+}
+
+export function wakeJobWorker() {
+  void tick();
 }
 
 export async function startJobWorker() {

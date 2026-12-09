@@ -2,7 +2,6 @@
 
 import { useState } from "react";
 
-import { MAX_BATCH_MANUSCRIPTS } from "@/lib/batch-manuscripts";
 import { MAX_PDF_BYTES, MAX_PDF_LABEL, pdfTooLargeMessage } from "@/lib/uploads";
 
 /**
@@ -122,7 +121,7 @@ export function ManuscriptField({
           />
           <small>
             {batch
-              ? `Select up to ${MAX_BATCH_MANUSCRIPTS} PDFs, each up to ${MAX_PDF_LABEL}. Each becomes its own test with its own link.`
+              ? `Select PDFs up to ${MAX_PDF_LABEL} each. Each report becomes a test in the folder.`
               : `PDF only, up to ${MAX_PDF_LABEL}.`}
           </small>
         </>
@@ -137,7 +136,7 @@ export function ManuscriptField({
             required
           />
           <small>
-            One direct link per line, up to {MAX_BATCH_MANUSCRIPTS} links, each to a publicly
+            One direct link per line, each to a publicly
             accessible PDF of up to {MAX_PDF_LABEL}. Each becomes its own test with its own link.
           </small>
         </>

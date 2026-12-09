@@ -341,6 +341,7 @@ export type QuestionSetOverviewItem = {
 
 export type QuestionSetOverview = {
   id: string;
+  testCode?: string;
   questionRevision: number;
   /** Empty when the set was never named; `label` is what to display. */
   name: string;
@@ -396,6 +397,7 @@ export type CreatedTestEntry = {
   createdAt: string;
   takerAllowlist: string[] | null;
   attempts: (AttemptListEntry & { deletesSet: boolean })[];
+  children?: { id: string; name: string }[];
 };
 
 /**

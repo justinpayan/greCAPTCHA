@@ -22,6 +22,7 @@ export const attemptEntrySchema = z.object({
   firstInteractionAt: z.iso.datetime({ offset: true }).optional(),
   grade: z.object({
     score: z.number().min(0).max(100),
+    folderRubricVersion: z.number().int().positive().optional(),
     feedback: z.string().optional(),
     criteria: z.array(criterionMarkSchema).optional(),
   }).optional(),

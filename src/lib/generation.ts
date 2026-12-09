@@ -35,6 +35,7 @@ export type GenerationJobPayload = {
   questionSetId: string;
   questionSetOwnerUserId?: string;
   sourceTemplateId?: string | null;
+  folderId?: string;
   apiKeyPayer: ApiKeyPayer;
   materialUploader: MaterialUploader;
   credentialOwnerUserId?: string;
@@ -181,6 +182,7 @@ export async function executeGeneration(
       id: payload.questionSetId,
       ownerUserId,
       sourceTemplateId: payload.sourceTemplateId ?? null,
+      folderId: payload.folderId ?? null,
       apiKeyPayer: payload.apiKeyPayer,
       materialUploader: payload.materialUploader,
       materialKind,

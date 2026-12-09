@@ -1,15 +1,17 @@
 import "server-only";
 
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { and, count, eq } from "drizzle-orm";
 
 import { db } from "@/db";
-import { attemptAnswers, attempts, questionSetRevisions, questionSets } from "@/db/schema";
+import { attemptAnswers, attempts, folderQuestionRubrics, questionSetRevisions, questionSets } from "@/db/schema";
 import { ATTEMPT_FORMAT, type AttemptDocument, type AttemptEntry } from "@/lib/attempt-document";
 import { finalizeDraft } from "@/lib/attempt-submit";
 import { buildResult } from "@/lib/attempts";
 import { backupInBackground } from "@/lib/backup";
-import { draftHasAnswer, fixedLevelPoints, parseDraft, questionBlockName, type StoredQuestion } from "@/lib/quiz";
+import { draftHasAnswer, fixedLevelPoints, parseDraft, questionBlockName, withoutGeneratedFixedRubricAdditions,
+  type AssessmentResult, type Rubric, type StoredQuestion } from "@/lib/quiz";
 
 export function ownedImportSet(questionSetId: string, ownerUserId: string) {
   const set = db.select().from(questionSets)
@@ -117,18 +119,30 @@ export function savePortableAttempt(
   attemptId: string = randomUUID(),
 ) {
   const questions = JSON.parse(set.questionsJson) as StoredQuestion[];
+  const applied = new Map<string, StoredQuestion>();
   const byId = new Map(questions.map((question) => [question.id, question]));
   const order: string[] = [];
   const seen = new Set<string>();
   const now = new Date().toISOString();
   const rows: Array<typeof attemptAnswers.$inferSelect> = document.answers.map((entry, index) => {
     const fail = (message: string): never => { throw new Error(`Answer ${index + 1}. ${message}`); };
-    const question = byId.get(entry.questionId);
+    let question = byId.get(entry.questionId);
     if (!question) return fail("The question ID does not belong to the target test.");
     if (seen.has(question.id)) fail("The question ID appears more than once.");
     seen.add(question.id);
     order.push(question.id);
     validateAnswer(entry, question, fail);
+    if (entry.grade?.folderRubricVersion) {
+      if (question.type !== "free_response" || !set.folderId) return fail("The folder rubric does not belong to this test.");
+      const configured = db.select().from(folderQuestionRubrics).where(and(
+        eq(folderQuestionRubrics.questionSetId, set.id), eq(folderQuestionRubrics.questionId, question.id),
+        eq(folderQuestionRubrics.revision, set.questionRevision),
+        eq(folderQuestionRubrics.rubricVersion, entry.grade.folderRubricVersion),
+      )).get();
+      if (!configured) return fail("The folder rubric version for this grade is unavailable.");
+      question = { ...question, rubric: JSON.parse(configured.rubricJson) as Rubric };
+      applied.set(question.id, question);
+    }
     return {
       id: randomUUID(),
       attemptId,
@@ -159,7 +173,8 @@ export function savePortableAttempt(
     if ((saved?.total ?? 0) >= limit) throw new Error(`Your account has reached its limit of ${limit} attempts.`);
 
     const result = document.status === "graded" ? buildResult({
-      attemptId, questions, order, answers: rows, questionSetId: set.id,
+      attemptId, questions: questions.map((question) => applied.get(question.id) ?? question),
+      order, answers: rows, questionSetId: set.id,
       takerUsername: label, paperName: set.paperName, contributions: set.contributions,
       materialKind: set.materialKind === "code" ? "code" : "pdf",
     }) : null;
@@ -198,6 +213,13 @@ export function exportPortableAttempt(attemptId: string, ownerUserId: string): A
   const answers = new Map(rows.map((row) => [row.questionId, row]));
   const order = JSON.parse(attempt.questionOrderJson) as string[];
   const graded = attempt.status === "graded";
+  const appliedRubrics = new Map<string, Rubric>();
+  if (graded && set.folderId && attempt.gradingJson) {
+    const result = JSON.parse(attempt.gradingJson) as AssessmentResult;
+    for (const review of result.questions) {
+      if (review.type === "free_response") appliedRubrics.set(review.questionId, review.rubric);
+    }
+  }
   return {
     format: ATTEMPT_FORMAT,
     version: 1,
@@ -226,6 +248,17 @@ export function exportPortableAttempt(attemptId: string, ownerUserId: string): A
           entry.grade.criteria = stored.criteria?.length
             ? stored.criteria.map((mark) => ({ ...mark, spans: mark.spans ?? [] }))
             : undefined;
+        }
+        if (question.type === "free_response") {
+          const rubric = appliedRubrics.get(question.id);
+          if (rubric && !isDeepStrictEqual(withoutGeneratedFixedRubricAdditions(question.rubric), rubric)) {
+            const versions = db.select().from(folderQuestionRubrics).where(and(
+              eq(folderQuestionRubrics.questionSetId, set.id), eq(folderQuestionRubrics.questionId, question.id),
+              eq(folderQuestionRubrics.revision, attempt.questionRevision ?? set.questionRevision),
+            )).all();
+            const version = versions.find(({ rubricJson }) => isDeepStrictEqual(JSON.parse(rubricJson), rubric));
+            if (version) entry.grade.folderRubricVersion = version.rubricVersion;
+          }
         }
       }
       return entry;

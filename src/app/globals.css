@@ -1857,6 +1857,17 @@ details.seb-payment-settings {
   margin: 12px 0 0;
 }
 
+.folder-rubric-fields {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.folder-rubric-editor textarea[readonly] {
+  background: var(--paper);
+}
+
 .question-edit-grow {
   flex: 1 1 14rem;
 }

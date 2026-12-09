@@ -3,7 +3,9 @@ import "server-only";
 import { and, count, desc, eq, inArray, isNotNull, ne, sql } from "drizzle-orm";
 
 import { db } from "@/db";
-import { attemptAnswers, attempts, conferenceSubmissions, jobs, questionSets, studyTemplates } from "@/db/schema";
+import { attemptAnswers, attempts, conferenceSubmissions, jobs, questionSets, studyTemplates, testFolders } from "@/db/schema";
+import { testCode } from "@/lib/test-code";
+import { ownedTestFolder } from "@/lib/test-folders";
 import { readStoredAllowlist, serializeAllowlist } from "@/lib/allowlist";
 import { manuscriptPath } from "@/lib/manuscripts";
 import { questionRubricSettings, rubricCards } from "@/lib/question-rubric-settings";
@@ -105,6 +107,7 @@ export async function getQuestionSetOverview(id: string, ownerUserId: string): P
   return {
     id: set.id,
     questionRevision: set.questionRevision,
+    ...(set.folderId ? { testCode: testCode(set.id) } : {}),
     name: set.name?.trim() ?? "",
     label: questionSetLabel(set.name, set.paperName),
     paperName: set.paperName,
@@ -239,6 +242,18 @@ function removeQuestionSet(id: string, ownerUserId: string) {
 
 export async function deleteQuestionSet(id: string, ownerUserId: string) {
   db.transaction(() => removeQuestionSet(id, ownerUserId));
+  runFileCleanup();
+}
+
+export function deleteTestFolder(id: string, ownerUserId: string) {
+  db.transaction(() => {
+    ownedTestFolder(id, ownerUserId);
+    const children = db.select({ id: questionSets.id }).from(questionSets)
+      .where(and(eq(questionSets.folderId, id), eq(questionSets.ownerUserId, ownerUserId))).all();
+    for (const child of children) removeQuestionSet(child.id, ownerUserId);
+    queueJobFileDeletions(db.select().from(jobs).where(eq(jobs.folderId, id)).all());
+    db.delete(testFolders).where(eq(testFolders.id, id)).run();
+  }, { behavior: "immediate" });
   runFileCleanup();
 }
 
@@ -394,7 +409,7 @@ export async function listAttempts(ownerUserId: string): Promise<AttemptListEntr
  * an invitation template whose per-taker generated sets are folded into the template.
  */
 export async function listCreatedTests(ownerUserId: string): Promise<CreatedTestEntry[]> {
-  const [sets, templates, rows, answered] = await Promise.all([
+  const [sets, templates, rows, answered, folders] = await Promise.all([
     db
       .select()
       .from(questionSets)
@@ -435,6 +450,7 @@ export async function listCreatedTests(ownerUserId: string): Promise<CreatedTest
       .from(attemptAnswers)
       .where(isNotNull(attemptAnswers.submittedAt))
       .groupBy(attemptAnswers.attemptId),
+    db.select().from(testFolders).where(eq(testFolders.ownerUserId, ownerUserId)).all(),
   ]);
   const answeredByAttempt = new Map(answered.map((row) => [row.attemptId, row]));
   const attemptsBySet = new Map<string, CreatedTestEntry["attempts"]>();
@@ -477,7 +493,7 @@ export async function listCreatedTests(ownerUserId: string): Promise<CreatedTest
   const invitationTemplateIds = new Set(invitationTemplates.map((template) => template.id));
   const generatedTests: CreatedTestEntry[] = sets
     .filter(
-      (set) => !set.sourceTemplateId || !invitationTemplateIds.has(set.sourceTemplateId),
+      (set) => !set.folderId && (!set.sourceTemplateId || !invitationTemplateIds.has(set.sourceTemplateId)),
     )
     .map((set) => ({
       id: set.id,
@@ -513,7 +529,21 @@ export async function listCreatedTests(ownerUserId: string): Promise<CreatedTest
     };
   });
 
-  return [...generatedTests, ...invitationTests].sort((left, right) =>
+  const folderTests: CreatedTestEntry[] = folders.map((folder) => {
+    const children = sets.filter((set) => set.folderId === folder.id);
+    const setup = JSON.parse(folder.setupJson) as StudyTemplateConfig;
+    return {
+      id: folder.id, name: folder.name, createdAt: folder.createdAt,
+      apiKeyPayer: "creator", materialUploader: "creator", materialKind: materialKindOf(setup),
+      modelId: setup.modelId, questionCount: setup.blocks.reduce((total, block) => total + block.count, 0),
+      invitationEnabled: false, invitationPath: null, takerAllowlist: null,
+      attempts: children.flatMap(({ id }) => attemptsBySet.get(id) ?? []),
+      children: children.map((set) => ({
+        id: set.id, name: questionSetLabel(set.name, set.paperName),
+      })),
+    };
+  });
+  return [...generatedTests, ...invitationTests, ...folderTests].sort((left, right) =>
     right.createdAt.localeCompare(left.createdAt),
   );
 }

@@ -10,6 +10,8 @@ import { locateEvidence } from "@/lib/evidence";
 import { parseBundle } from "@/lib/code-bundle";
 import { type GenerationMaterial, gradeFreeResponseBlock } from "@/lib/openrouter";
 import { readManuscript } from "@/lib/manuscripts";
+import { applyFolderRubrics, type FolderRubricSnapshot } from "@/lib/folder-rubrics";
+import { ownedTestFolder } from "@/lib/test-folders";
 import { type AssessmentResult, endpointOf, type PdfEngine, type StoredFreeResponseQuestion } from "@/lib/quiz";
 
 /**
@@ -156,7 +158,9 @@ async function finalizeAttempt(
 export async function ensureGraded(
   attemptId: string,
   credential: string | (() => Promise<string>),
-  { regrade = false, canCommit = () => true }: { regrade?: boolean; canCommit?: () => boolean } = {},
+  { regrade = false, canCommit = () => true, folderRubric }: {
+    regrade?: boolean; canCommit?: () => boolean; folderRubric?: FolderRubricSnapshot;
+  } = {},
 ): Promise<AssessmentResult> {
   const quiz = await loadAttemptContext(attemptId);
   if (regrade && quiz.attempt.status !== "graded") throw new Error("Only graded attempts can be regraded.");
@@ -166,6 +170,17 @@ export async function ensureGraded(
       takerUsername: quiz.attempt.takerUsername,
       contributions: quiz.set.contributions,
     });
+  }
+  if (quiz.set.folderId && !folderRubric) {
+    const folder = ownedTestFolder(quiz.set.folderId, quiz.set.ownerUserId);
+    folderRubric = {
+      version: folder.rubricVersion, blocks: folder.setup.blocks, blockVersions: folder.setup.rubricVersions,
+    };
+  }
+  if (folderRubric?.version) {
+    quiz.questions = await applyFolderRubrics(
+      folderRubric, quiz.set, quiz.attempt.questionRevision ?? quiz.set.questionRevision, quiz.questions, credential,
+    );
   }
   return finalizeAttempt(quiz, credential, canCommit);
 }

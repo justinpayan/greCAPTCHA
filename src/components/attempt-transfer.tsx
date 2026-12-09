@@ -147,13 +147,14 @@ function storedScan(key: string, value?: string | null) {
 }
 
 export function AttemptImport({
-  overview, onImported,
+  overview, onImported, initialJobId,
 }: {
   overview: Pick<QuestionSetOverview, "id" | "items">;
   onImported: (questionSetId: string) => void;
+  initialJobId?: string;
 }) {
   const storageKey = `grecaptcha-scan-${overview.id}`;
-  const [jobId, setJobId] = useState(() => storedScan(storageKey));
+  const [jobId, setJobId] = useState(() => initialJobId ?? storedScan(storageKey));
   const [open, setOpen] = useState(Boolean(jobId));
   const [file, setFile] = useState<File | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);

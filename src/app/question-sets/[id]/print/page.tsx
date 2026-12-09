@@ -21,6 +21,5 @@ export default async function QuestionSetPrintPage({
   });
   if (overview.items.length === 0) notFound();
 
-  const { items, paperName, materialKind } = overview;
-  return <PrintableQuestionSet overview={{ items, paperName, materialKind }} withKey={key === "1"} />;
+  return <PrintableQuestionSet overview={overview} withKey={key === "1"} />;
 }

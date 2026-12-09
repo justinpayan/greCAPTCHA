@@ -106,6 +106,25 @@ contains an answer.
 Skipped and timed-out items remain distinct from ordinary wrong answers in the
 review and export.
 
+### Batch assessments for a class
+
+With **Creator pays** and **Creator uploads** selected, choose **Batch** and
+add report PDFs, codebase ZIPs, or repository links. Open the resulting folder
+under **Tests I've Created** to add late submissions. Use **Download question
+PDFs** for a ZIP of ready question sets and **Download grade report PDFs** for a
+ZIP of graded attempts. The default account quota is 1,000 saved tests, with one
+slot per report or codebase.
+
+Upload completed scans from the folder as they arrive. The app reads the printed
+test code and title, imports clear matches as ungraded attempts, and lists scans
+that need review. Use **Grade ungraded attempts** when ready. **Edit rubric**
+opens the folder's question families with read-only question prompts and a
+choice of fixed or model-written rubrics for each family. Use **Regrade folder**
+to apply saved rubric changes to existing attempts. For a
+codebase folder whose test model handles text only, scan import uses a
+PDF-capable model from the same endpoint. Generation and grading use the
+folder's configured test model.
+
 ## Assessment behavior
 
 - A landing page appears before each question set. It always states the overall

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { eq, inArray, lte, sql } from "drizzle-orm";
 import { db, databaseFile } from "@/db";
-import { attemptFeedback, attempts, conferenceCredentials, conferenceSubmissions, fileDeletions, jobs, questionSets, studyTemplates, users } from "@/db/schema";
+import { attemptFeedback, attempts, conferenceCredentials, conferenceSubmissions, fileDeletions, jobs, questionSets, studyTemplates, testFolders, users } from "@/db/schema";
 import { isInvitationTemplate } from "@/lib/quiz";
 import { templateMaterialPath } from "@/lib/manuscripts";
 import { deleteJobKey } from "@/lib/openrouter-key-store";
@@ -39,6 +39,7 @@ export function runFileCleanup() {
 export function hasRemainingTests(userId: string) {
   return Boolean(
     db.select({ id: questionSets.id }).from(questionSets).where(eq(questionSets.ownerUserId, userId)).get() ||
+    db.select({ id: testFolders.id }).from(testFolders).where(eq(testFolders.ownerUserId, userId)).get() ||
     db.select().from(studyTemplates).where(eq(studyTemplates.ownerUserId, userId)).all()
       .some((template) => isInvitationTemplate({ ...template, config: JSON.parse(template.configJson) }))
   );

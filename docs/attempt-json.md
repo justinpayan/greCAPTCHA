@@ -20,6 +20,8 @@ Multiple-choice answers use `{"type":"multiple_choice","optionId":"option-id"}`.
 
 Every grade has a numeric `score` between 0 and 100. For objective questions, the score must agree with the test's answer key. Their report feedback is rebuilt from the target test. For free responses, include `feedback` and `criteria` when recorded. `criteria` contains one entry per rubric criterion, indexed from zero, with `criterionIndex`, `awarded`, `justification`, and `spans`. Each evidence span has a zero-based, inclusive `start` and exclusive `end` in UTF-16 code units of the exact response. Marks must respect each criterion's maximum and any allowed levels. Their sum, rounded to one decimal place, must match the score. Older grades can omit criterion detail. Unanswered questions score zero. Warm-up questions are excluded from the rebuilt overall score.
 
+Free-response grades made with a revised folder rubric can include `folderRubricVersion`. On import, the version must exist for that question on the target test so the app can validate the marks against the applied rubric.
+
 On import, `unanswered` is submitted under the usual skip rules, while explicit `skipped` and `timed_out` are preserved. An active online attempt exports as an ungraded snapshot of its saved answers and recorded timing. Scan imports omit timing.
 
 ## Ungraded example

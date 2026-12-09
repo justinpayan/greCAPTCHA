@@ -3,7 +3,6 @@ import { describe, expect, it } from "vitest";
 import {
   batchTestNames,
   manuscriptLabel,
-  MAX_BATCH_MANUSCRIPTS,
   readBatchManuscripts,
 } from "@/lib/batch-manuscripts";
 import { MAX_PDF_BYTES } from "@/lib/uploads";
@@ -32,16 +31,25 @@ describe("batch manuscripts", () => {
     ]);
   });
 
-  it("refuses an empty batch, an oversized one, and an oversized or non-PDF file", () => {
+  it("accepts a class of 60 PDF reports in one selection", () => {
+    const form = new FormData();
+    for (let index = 0; index < 60; index += 1) form.append("paper", pdf(`report-${index}.pdf`));
+    expect(readBatchManuscripts(form)).toHaveLength(60);
+  });
+
+  it("accepts 60 ZIPs or repository links in one selection", () => {
+    const zips = new FormData();
+    const links = new FormData();
+    for (let index = 0; index < 60; index += 1) {
+      zips.append("codebase", new File(["PK"], `project-${index}.zip`));
+    }
+    links.set("repoUrls", Array.from({ length: 60 }, (_, index) => `https://github.com/course/project-${index}`).join("\n"));
+    expect(readBatchManuscripts(zips)).toHaveLength(60);
+    expect(readBatchManuscripts(links)).toHaveLength(60);
+  });
+
+  it("refuses an empty batch or an oversized or non-PDF file", () => {
     expect(() => readBatchManuscripts(new FormData())).toThrow(/at least one/);
-
-    const many = new FormData();
-    many.set(
-      "paperUrls",
-      Array.from({ length: MAX_BATCH_MANUSCRIPTS + 1 }, (_, i) => `https://x.org/${i}.pdf`).join("\n"),
-    );
-    expect(() => readBatchManuscripts(many)).toThrow(/at most/);
-
     const big = new FormData();
     big.append("paper", pdf("big.pdf", MAX_PDF_BYTES + 1));
     expect(() => readBatchManuscripts(big)).toThrow(/big\.pdf/);

@@ -5,10 +5,11 @@ import { z } from "zod";
 
 import { db } from "@/db";
 import { attempts, jobs } from "@/db/schema";
+import { queueFileDeletions, runFileCleanup } from "@/lib/account-deletion";
 import { ATTEMPT_FORMAT, parseAttemptDocument, type AttemptDocument, type AttemptEntry } from "@/lib/attempt-document";
 import { ownedImportSet, savePortableAttempt } from "@/lib/attempt-portability";
 import { readEncryptedFile } from "@/lib/data-encryption";
-import { callOpenRouter, getOpenRouterModels } from "@/lib/openrouter";
+import { callOpenRouter, getOpenRouterModels, type OpenRouterModel } from "@/lib/openrouter";
 import { requireOpenRouterCredential } from "@/lib/openrouter-credentials";
 import { OpenRouterError } from "@/lib/openrouter-errors";
 import { countPdfPages } from "@/lib/pdf-title";
@@ -22,13 +23,42 @@ export type AttemptOcrPayload = {
   filePath: string;
   participantLabel?: string;
   credentialOwnerUserId: string;
+  folderId?: string;
+  scanName?: string;
+  scanModelId?: string;
 };
 
 export type ScanImportResult =
   | { attemptId: string }
-  | { review: { document: AttemptDocument; issues: string[] } };
+  | { review: { document: AttemptDocument; issues: string[] } }
+  | { matchReview: { title: string | null; code: string | null; reason: string } };
 
 export class PermanentScanError extends Error {}
+const pdfSupportMessage = "The configured model does not support native PDF input. Use a test with a PDF-capable model or import an attempt as JSON.";
+
+export async function chooseScanModel(
+  apiKey: string, endpoint: string, preferredId: string, allowFallback: boolean,
+) {
+  const models = allowFallback
+    ? await getOpenRouterModels(apiKey, endpoint)
+    : await getOpenRouterModels(apiKey, endpoint).catch(() => []);
+  const preferred = models.find(({ id }) => id === preferredId);
+  const canReadPdf = ({ inputModalities }: OpenRouterModel) =>
+    inputModalities.includes("file") || inputModalities.includes("pdf");
+  if (preferred && canReadPdf(preferred)) return preferredId;
+  if (!allowFallback && !preferred) return preferredId;
+  if (allowFallback) {
+    const price = (model: OpenRouterModel) => {
+      const prompt = Number(model.pricing?.prompt);
+      const completion = Number(model.pricing?.completion);
+      return prompt >= 0 && completion >= 0 ? prompt + completion : Infinity;
+    };
+    const fallback = models.filter(canReadPdf).sort((left, right) => price(left) - price(right))[0];
+    if (fallback) return fallback.id;
+    throw new PermanentScanError("The configured endpoint has no available PDF-capable scan model.");
+  }
+  throw new PermanentScanError(pdfSupportMessage);
+}
 
 function checkScanRevision(payload: AttemptOcrPayload, revision: number) {
   if ((payload.questionRevision ?? 0) !== revision) {
@@ -232,16 +262,13 @@ export async function executeAttemptOcr(jobId: string, runCount: number, payload
   if (!pageCount) throw new PermanentScanError("The PDF could not be read. Upload an unlocked, readable scan.");
   const endpoint = endpointOf(set);
   const apiKey = await requireOpenRouterCredential(payload.credentialOwnerUserId, endpoint);
-  const model = (await getOpenRouterModels(apiKey, endpoint).catch(() => []))
-    .find(({ id }) => id === set.modelId);
-  const pdfSupportMessage = "The configured model does not support native PDF input. Use a test with a PDF-capable model or import an attempt as JSON.";
-  if (model && !model.inputModalities.some((modality) => modality === "file" || modality === "pdf")) {
-    throw new PermanentScanError(pdfSupportMessage);
-  }
+  const modelId = payload.scanModelId ?? await chooseScanModel(
+    apiKey, endpoint, set.modelId, Boolean(payload.folderId && set.materialKind === "code"),
+  );
   const raw = await callOpenRouter({
     apiKey,
     endpoint,
-    modelId: set.modelId,
+    modelId,
     material: {
       kind: "pdf", pdfEngine: "native",
       file: new File([new Uint8Array(bytes)], "answer-sheet.pdf", { type: "application/pdf" }),
@@ -265,7 +292,7 @@ export async function executeAttemptOcr(jobId: string, runCount: number, payload
 
 export function confirmAttemptScan(questionSetId: string, jobId: string, ownerUserId: string, answers: unknown) {
   const set = ownedImportSet(questionSetId, ownerUserId);
-  return db.transaction((tx) => {
+  const saved = db.transaction((tx) => {
     const job = tx.select().from(jobs).where(and(
       eq(jobs.id, jobId), eq(jobs.ownerUserId, ownerUserId),
       eq(jobs.type, "attempt_ocr"), eq(jobs.status, "completed"),
@@ -276,6 +303,7 @@ export function confirmAttemptScan(questionSetId: string, jobId: string, ownerUs
     }
     const result = JSON.parse(job.resultJson) as ScanImportResult;
     if ("attemptId" in result) return result;
+    if (!("review" in result)) throw new Error("Choose the matching test before reviewing the answers.");
     checkScanRevision(payload, set.questionRevision);
     // The owner may correct the answers. The completed scan fixes the import's label and
     // state, and neither scan review nor OCR submits grading or fabricates timing.
@@ -288,6 +316,9 @@ export function confirmAttemptScan(questionSetId: string, jobId: string, ownerUs
     }
     const saved = savePortableAttempt(set, document, payload.attemptId);
     tx.update(jobs).set({ resultJson: JSON.stringify(saved), attemptId: saved.attemptId }).where(eq(jobs.id, jobId)).run();
+    if (payload.folderId) queueFileDeletions([payload.filePath]);
     return saved;
   }, { behavior: "immediate" });
+  runFileCleanup();
+  return saved;
 }

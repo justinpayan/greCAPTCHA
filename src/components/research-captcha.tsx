@@ -12,6 +12,7 @@ import {
 import {
   batchTestNames,
   readBatchManuscripts,
+  setBatchMaterial,
   type BatchManuscript,
 } from "@/lib/batch-manuscripts";
 import { errorFromPayload, isOpenRouterError } from "@/lib/openrouter-errors";
@@ -24,7 +25,7 @@ import {
   type KeySource,
 } from "@/lib/openrouter-browser-key";
 
-import { FixedRubricEditor, starterFixedRubric } from "@/components/fixed-rubric-editor";
+import { FamilyRubricFields, QuestionPromptField } from "@/components/family-rubric-fields";
 import { AttemptJsonExport, AttemptPdfExport } from "@/components/attempt-transfer";
 import { CodebaseField } from "@/components/codebase-field";
 import {
@@ -36,6 +37,7 @@ import { ManuscriptField } from "@/components/manuscript-field";
 import { ProfessorOpenRouterPanel } from "@/components/professor-openrouter-panel";
 import { ToastStack, type ToastItem } from "@/components/toast-stack";
 import { SetOverview } from "@/components/set-overview";
+import { TestFolder } from "@/components/test-folder";
 import { TemplateTransfer } from "@/components/template-transfer";
 import { MaterialTag } from "@/components/material-tag";
 import { WorkflowTag } from "@/components/workflow-tag";
@@ -117,7 +119,7 @@ type BatchNotice = {
   copied?: boolean;
 };
 
-const MANUSCRIPT_FIELDS = new Set(["paper", "paperUrl", "paperUrls", "codebase", "repoUrl", "repoToken"]);
+const MANUSCRIPT_FIELDS = new Set(["paper", "paperUrl", "paperUrls", "codebase", "repoUrl", "repoUrls", "repoToken"]);
 
 /** JSON with object keys sorted, so two equal values serialize the same whatever their key order. */
 function canonicalJson(value: unknown): string {
@@ -221,15 +223,7 @@ function formForManuscript(form: FormData, item: BatchManuscript): FormData {
   for (const [key, value] of form.entries()) {
     if (!MANUSCRIPT_FIELDS.has(key)) copy.append(key, value);
   }
-  if (item.kind === "file") copy.set("paper", item.file, item.file.name);
-  else if (item.kind === "link") copy.set("paperUrl", item.url);
-  else if (item.kind === "zip") copy.set("codebase", item.file, item.file.name);
-  else {
-    copy.set("repoUrl", item.url);
-    // One token for the whole batch, e.g. a course organisation's, sent with every repository.
-    const token = form.get("repoToken");
-    if (typeof token === "string" && token.trim()) copy.set("repoToken", token);
-  }
+  setBatchMaterial(copy, item, form.get("repoToken"));
   return copy;
 }
 const FEATURED_MODEL_IDS = [
@@ -475,6 +469,7 @@ export function ResearchCaptcha({
   username,
   initialGetStartedHidden = false,
   initialMode = "default",
+  initialOpenFolder,
   canAdministerTests,
   mfaEnrolled,
 }: {
@@ -483,7 +478,8 @@ export function ResearchCaptcha({
   mfaEnrolled: boolean;
   /** The account's saved choice to hide the Get started guide, read on the server. */
   initialGetStartedHidden?: boolean;
-  initialMode?: "default" | "mine";
+  initialMode?: "default" | "mine" | "resume";
+  initialOpenFolder?: string;
 }) {
   const [getStartedHidden, setGetStartedHidden] = useState(initialGetStartedHidden);
 
@@ -573,7 +569,9 @@ export function ResearchCaptcha({
   /** Attempt whose link is mid-update, so only that row's button shows a pending state. */
   const [togglingLinkId, setTogglingLinkId] = useState("");
   const [resettingId, setResettingId] = useState("");
-  const [expandedTestIds, setExpandedTestIds] = useState<Set<string>>(new Set());
+  const [expandedTestIds, setExpandedTestIds] = useState<Set<string>>(
+    () => new Set(initialOpenFolder ? [initialOpenFolder] : []),
+  );
   const [allowlistOpenTestIds, setAllowlistOpenTestIds] = useState<Set<string>>(new Set());
   const [paperError, setPaperError] = useState("");
   // Key problems found while generating or grading (a rejected or expired key), shown as a
@@ -981,6 +979,7 @@ export function ResearchCaptcha({
       ].some((field) => field.toLowerCase().includes(query));
       return (
         parentMatches ||
+        test.children?.some((child) => child.name.toLowerCase().includes(query)) ||
         test.attempts.some((entry) =>
           [
             entry.setLabel,
@@ -1355,6 +1354,7 @@ export function ResearchCaptcha({
    * otherwise the separate set generated for each taker who has started it.
    */
   function questionSetIdsFor(test: CreatedTestEntry): string[] {
+    if (test.children) return test.children.map(({ id }) => id);
     if (test.apiKeyPayer === "creator" && test.materialUploader === "creator") return [test.id];
     return [...new Set(test.attempts.map((entry) => entry.questionSetId))];
   }
@@ -1793,10 +1793,46 @@ export function ResearchCaptcha({
     if (templateId) form.set("sourceTemplateId", templateId);
   }
 
-  /**
-   * One question set per manuscript, generated one after another: the server runs at most one
-   * generation per account at a time, so each manuscript is sent once the previous one is done.
-   */
+  async function queueTestFolder(form: FormData, config: StudyTemplateConfig, items: BatchManuscript[]) {
+    const folderId = crypto.randomUUID();
+    const code = materialKindOf(config) === "code";
+    const label = code ? "codebase" : "report";
+    setWorking(true);
+    setError("");
+    setPaperError("");
+    setBatchNotice(null);
+    setGenerationNotice(null);
+    const failed: BatchNotice["failed"] = [];
+    try {
+      for (const [index, item] of items.entries()) {
+        setGenerationStatus(`Adding ${label} ${index + 1} of ${items.length}…`);
+        const body = formForManuscript(form, item);
+        setGenerationFields(body, config, "");
+        body.set("folderId", folderId);
+        body.set("folderName", setName.trim() || (code ? "Codebase batch" : "Report batch"));
+        body.set("inputKey", crypto.randomUUID());
+        try {
+          const response = await fetch("/api/question-sets", { method: "POST", body });
+          const payload = await response.json();
+          if (!response.ok) throw errorFromPayload(payload, `Unable to queue the ${label}.`);
+        } catch (caught) {
+          failed.push({ name: item.label, message: userFacingMessage(caught, `Unable to queue the ${label}.`) });
+        }
+      }
+    } finally {
+      await refreshCatalog();
+      if (failed.length < items.length) {
+        setExpandedTestIds((current) => new Set([...current, folderId]));
+        setCatalogSearch("");
+        setMode("resume");
+      }
+      if (failed.length) setBatchNotice({ created: [], failed });
+      setWorking(false);
+      setGenerationStatus("");
+    }
+  }
+
+  /** A creator-funded batch queues each source under one persistent test folder. */
   async function generateBatch(
     event: FormEvent<HTMLFormElement>,
     config: StudyTemplateConfig,
@@ -1812,88 +1848,7 @@ export function ResearchCaptcha({
       setError("");
       return setPaperError(userFacingMessage(caught, "Unable to read the batch."));
     }
-    const names = batchTestNames(setName, items);
-    setPaperError("");
-    setWorking(true);
-    setGenerationNotice(null);
-    setBatchNotice(null);
-    setFailedGenerationJobId("");
-    setError("");
-    setKeyError("");
-    const outcome: BatchNotice = { created: [], failed: [] };
-    try {
-      for (const [index, item] of items.entries()) {
-        const name = names[index];
-        const failed = outcome.failed.length;
-        const prefix = `Test ${index + 1} of ${items.length}${failed ? ` (${failed} failed)` : ""}`;
-        setGenerationStatus(
-          item.kind === "link"
-            ? `${prefix}: fetching the linked PDF…`
-            : item.kind === "repo"
-              ? `${prefix}: downloading the repository…`
-              : `${prefix}: uploading…`,
-        );
-        const itemForm = formForManuscript(form, item);
-        // Without a shared name, each test is named after its PDF by the server, as for one.
-        setGenerationFields(itemForm, config, setName.trim() ? name : "");
-        try {
-          const response = await fetch("/api/question-sets", { method: "POST", body: itemForm });
-          const payload = await response.json();
-          if (!response.ok) throw errorFromPayload(payload, "Unable to generate questions.");
-          const jobId = String(payload.jobId ?? "");
-          if (!jobId) throw new Error("The generation job was not created.");
-          let questionSetId = "";
-          while (!questionSetId) {
-            await new Promise((resolve) => window.setTimeout(resolve, 1_000));
-            const jobResponse = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`);
-            const jobPayload = await jobResponse.json();
-            if (!jobResponse.ok) throw errorFromPayload(jobPayload, "Unable to check generation.");
-            const job = jobPayload.job as {
-              status: string;
-              progressCurrent: number;
-              progressTotal: number;
-              error?: string;
-              errorSource?: string;
-              result?: { questionSetId?: string };
-            };
-            setGenerationStatus(
-              job.status === "running"
-                ? `${prefix}: generating block ${Math.min(job.progressCurrent + 1, job.progressTotal)} of ${job.progressTotal}…`
-                : `${prefix}: waiting for a generation worker…`,
-            );
-            if (job.status === "failed") throw errorFromPayload(job, "Question generation failed.");
-            if (job.status === "completed") {
-              questionSetId = String(job.result?.questionSetId ?? "");
-              if (!questionSetId) throw new Error("Generation completed without a question set.");
-            }
-          }
-          outcome.created.push({ name, link: await activateQuestionSetLink(questionSetId) });
-        } catch (caught) {
-          outcome.failed.push({
-            name,
-            message: userFacingMessage(caught, "Question generation failed."),
-          });
-          // A key problem fails every manuscript the same way, so stop rather than repeat it,
-          // and list the manuscripts never sent so the tally still covers the whole batch.
-          if (isOpenRouterError(caught)) {
-            for (const skipped of names.slice(index + 1)) {
-              outcome.failed.push({
-                name: skipped,
-                message: "Not sent: the batch stopped after an OpenRouter error (see API Access).",
-              });
-            }
-            throw caught;
-          }
-        }
-      }
-    } catch (caught) {
-      reportError(caught, "Question generation failed.");
-    } finally {
-      await refreshCatalog().catch(() => undefined);
-      if (outcome.created.length || outcome.failed.length) setBatchNotice(outcome);
-      setWorking(false);
-      setGenerationStatus("");
-    }
+    return queueTestFolder(form, config, items);
   }
 
   async function generateSet(
@@ -2717,6 +2672,20 @@ export function ResearchCaptcha({
                 )}
                 {visibleCreatedTests.map((test) => {
                   const expanded = expandedTestIds.has(test.id);
+                  if (test.children) {
+                    return <TestFolder key={test.id} test={test} selected={selectedTestIds.has(test.id)}
+                      onSelect={() => toggleTestSelected(test.id)} expanded={expanded}
+                      onExpand={() => setExpandedTestIds((current) => {
+                        const next = new Set(current);
+                        if (!next.delete(test.id)) next.add(test.id);
+                        return next;
+                      })}
+                      onRefresh={refreshCatalog} onOpenSet={(id) => void showSetOverview(id)}
+                      onOpenAttempt={(id) => void openAttempt(id)} onResetAttempt={(entry) => void resetAttemptRow(entry)}
+                      resettingId={resettingId} onDeleteAttempt={(entry) => void deleteAttemptRow(entry)}
+                      onDeleteChild={(child) => void deleteCreatedTest(child)}
+                      onShareReport={activateQuestionSetLink} />;
+                  }
                   const hasInvitation =
                     test.apiKeyPayer !== "creator" || test.materialUploader !== "creator";
                   const allowlistOpen = allowlistOpenTestIds.has(test.id);
@@ -3510,88 +3479,9 @@ export function ResearchCaptcha({
                           />
                           Warm-up card — asked first and excluded from the overall score
                         </label>
-                        {/* A free-response card splits its instructions in two, stacked in the
-                            order they are sent; other types have answer keys, not rubrics. */}
-                        <div className="field full">
-                          <label htmlFor={`${block.id}-prompt`}>
-                            {block.type === "fixed_free_response" ? "Question text" : "Question generation prompt"}
-                          </label>
-                          <textarea
-                            className="control prompt-control"
-                            id={`${block.id}-prompt`}
-                            maxLength={20_000}
-                            value={block.prompt}
-                            onChange={(event) =>
-                              updateBlock(block.id, { prompt: event.target.value })
-                            }
-                          />
-                        </div>
+                        <QuestionPromptField block={block} onChange={(prompt) => updateBlock(block.id, { prompt })} />
                         {isFreeResponseBlock(block) && (
-                          <div className="field full fixed-rubric">
-                            <div className="fixed-rubric-head">
-                              <span className="field-label field-label-row">
-                                {activeFixedRubric(block) ? "Fixed rubric" : "Model-written rubrics"}
-                                <FieldHint
-                                  text={
-                                    activeFixedRubric(block)
-                                      ? "This rubric grades every question from the card. Each criterion awards the points of one of its levels. Any rubric summary you provide appears with each question."
-                                      : "The model writes a rubric for each question, following the rubric generation prompt."
-                                  }
-                                />
-                              </span>
-                              {activeFixedRubric(block) ? (
-                                <button
-                                  className="inline-link"
-                                  type="button"
-                                  // The rubric is kept, so switching back restores it as it was.
-                                  onClick={() => updateBlock(block.id, { modelWrittenRubric: true })}
-                                >
-                                  Use model-written rubrics instead
-                                </button>
-                              ) : (
-                                <button
-                                  className="inline-link"
-                                  type="button"
-                                  onClick={() =>
-                                    updateBlock(block.id, {
-                                      modelWrittenRubric: false,
-                                      fixedRubric: block.fixedRubric ?? starterFixedRubric(),
-                                    })
-                                  }
-                                >
-                                  {block.fixedRubric
-                                    ? "Use the fixed rubric instead"
-                                    : "Create a fixed rubric"}
-                                </button>
-                              )}
-                            </div>
-                            {activeFixedRubric(block) ? (
-                              <FixedRubricEditor
-                                id={`${block.id}-rubric`}
-                                rubric={block.fixedRubric!}
-                                onChange={(fixedRubric) => updateBlock(block.id, { fixedRubric })}
-                              />
-                            ) : (
-                              <div className="field">
-                                <label htmlFor={`${block.id}-rubric-prompt`}>
-                                  Rubric generation prompt
-                                  <FieldHint
-                                    text={block.type === "fixed_free_response"
-                                      ? "Sent with the question text when the model writes its rubric."
-                                      : "Sent to the model right after the question generation prompt, in the same request. Leave blank to put all instructions in the question prompt."}
-                                  />
-                                </label>
-                                <textarea
-                                  className="control prompt-control"
-                                  id={`${block.id}-rubric-prompt`}
-                                  value={block.rubricPrompt}
-                                  onChange={(event) =>
-                                    updateBlock(block.id, { rubricPrompt: event.target.value })
-                                  }
-                                />
-                              </div>
-                            )}
-                          </div>
+                          <FamilyRubricFields block={block} onChange={(patch) => updateBlock(block.id, patch)} />
                         )}
                       </div>
                     )}
