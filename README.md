@@ -2,8 +2,12 @@
 
 Authors: Justin Payan*, Bálint Gyevnár*, Atoosa Kasirzadeh, Nihar B. Shah; (* equal contribution)
 
-The `main` branch holds information about the research article, the code for running the experiments in the research article, and the anonymized data from the article.
-If you want to see the source code for [www.grecaptcha.com](http://www.grecaptcha.com), you should look in the `public_version` branch.
+The `paper_experiments` branch contains the code used to run the experiments
+described in the [paper](https://arxiv.org/abs/2609.20481)
+and the study’s anonymized participant data. The
+[`main`](https://github.com/justinpayan/greCAPTCHA/tree/main) branch contains
+the source code for the public greCAPTCHA web application at
+[www.grecaptcha.com](https://www.grecaptcha.com).
 
 ## Summary
 
@@ -16,11 +20,10 @@ saved sets and templates; paired experiments; participant links; CSV export;
 and SQLite backups. Answer keys and researcher-only metadata are never sent to
 the participant during an assessment.
 
-This repository provides supplementary material for the [paper](https://www.cs.cmu.edu/~nihars/preprints/greCAPTCHA.pdf) with the same title as the repo.
-There are two primary artefacts:
+The study materials on this branch include:
 
-1. **Prototype greCAPTCHA:** A web application to host a prototype greCAPTCHA assessment that elicits evidence about whether claimed authors understand their own paper and could take responsibility for them. See below for setup.
-2. **Anonymized Participant Data:** An anonymized dataset of 31 participants' experience interacting with this system, found in the `data_anonymized/` folder.
+1. **Study prototype:** The web application used to run manuscript-specific assessments that elicit evidence that claimed authors understand their manuscript and can take responsibility for it. See [local setup](#local-setup).
+2. **Anonymized participant data:** Data from 31 study participants, available in [`data_anonymized/`](data_anonymized/).
 
 If you use our work please cite it. A bibtex blurb is available [below](#please-cite).
 
