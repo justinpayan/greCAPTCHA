@@ -181,7 +181,7 @@ export const DEFAULT_CODE_GRADING_INSTRUCTIONS = `- **Content only:** no points 
 - **Check against the code:** verify every technical claim against the submitted code. Credit claims supported by the code even when they differ from the rubric's guidance, and give no credit for claims the code contradicts.
 - **This code, not code in general:** give no credit for general programming knowledge that is not connected to this code.
 - **Minimum is enough:** full credit means the minimum sufficient answer. Extra examples, alternatives, or fixes are never required unless the question asks for them.
-- If the participant gets the correct answer but adds additional incorrect answers, you should not give them full credit.
+- If the participant gets the correct answer but adds additional incorrect answers, you should not give them full credit. Specifically, if the number of responses (A) exceeds the required number (n), the score is calculated from a maximum of n correct responses, minus deductions for any incorrect responses exceeding n.
 - **Implied steps count:** credit a step that the answer clearly entails, even if it is not stated separately, but do not infer reasoning the answer does not support.`;
 
 export function createDefaultCodeBlocks(): QuestionBlockConfig[] {

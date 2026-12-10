@@ -174,7 +174,7 @@ export const DEFAULT_GRADING_INSTRUCTIONS = `- **Content only:** no points for f
 - **Any valid wording:** accept equivalent wording, informal phrasing and notation, and do not require the paper's own terms.
 - **Minimum is enough:** full credit means the minimum sufficient answer. Extra examples, comparisons or caveats are never required unless the question asks for them.
 - **Other valid answers count:** an answer that differs from the sample but is valid and specific to the paper earns full credit.
-- If the participant gets the correct answer but adds additional incorrect answers, you should not give them full credit.
+- If the participant gets the correct answer but adds additional incorrect answers, you should not give them full credit. Specifically, if the number of responses (A) exceeds the required number (n), the score is calculated from a maximum of n correct responses, minus deductions for any incorrect responses exceeding n.
 - **Implied steps count:** credit a step that the answer clearly entails, even if it is not stated separately, but do not infer reasoning the answer does not support.`;
 
 export function createDefaultStudyBlocks(): QuestionBlockConfig[] {
