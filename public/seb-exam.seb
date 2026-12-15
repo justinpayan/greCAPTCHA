@@ -332,9 +332,9 @@
         <key>autostart</key>
         <false />
         <key>iconInTaskbar</key>
-        <true />
-        <key>runInBackground</key>
         <false />
+        <key>runInBackground</key>
+        <true />
         <key>allowUserToChooseApp</key>
         <false />
         <key>strongKill</key>
@@ -342,7 +342,7 @@
         <key>os</key>
         <integer>1</integer>
         <key>title</key>
-        <string />
+        <string>Zoom</string>
         <key>description</key>
         <string />
         <key>executable</key>
@@ -352,7 +352,7 @@
         <key>windowHandlingProcess</key>
         <string />
         <key>path</key>
-        <string />
+        <string>%APPDATA%\Zoom\bin</string>
         <key>identifier</key>
         <string />
         <key>arguments</key>
@@ -366,21 +366,21 @@
         <key>autostart</key>
         <false />
         <key>iconInTaskbar</key>
-        <true />
-        <key>runInBackground</key>
         <false />
+        <key>runInBackground</key>
+        <true />
         <key>allowUserToChooseApp</key>
         <false />
         <key>strongKill</key>
         <false />
         <key>os</key>
-        <integer>1</integer>
+        <integer>0</integer>
         <key>title</key>
-        <string />
+        <string>Zoom</string>
         <key>description</key>
         <string />
         <key>executable</key>
-        <string>obs32.exe</string>
+        <string>zoom.us</string>
         <key>originalName</key>
         <string />
         <key>windowHandlingProcess</key>
@@ -388,7 +388,9 @@
         <key>path</key>
         <string />
         <key>identifier</key>
-        <string />
+        <string>us.zoom.xos</string>
+        <key>teamIdentifier</key>
+        <string>BJ4HAAB9B3</string>
         <key>arguments</key>
         <array></array>
         <key>signature</key>
@@ -400,9 +402,9 @@
         <key>autostart</key>
         <false />
         <key>iconInTaskbar</key>
-        <true />
-        <key>runInBackground</key>
         <false />
+        <key>runInBackground</key>
+        <true />
         <key>allowUserToChooseApp</key>
         <false />
         <key>strongKill</key>
@@ -410,7 +412,7 @@
         <key>os</key>
         <integer>1</integer>
         <key>title</key>
-        <string />
+        <string>OBS Studio</string>
         <key>description</key>
         <string />
         <key>executable</key>
@@ -420,7 +422,7 @@
         <key>windowHandlingProcess</key>
         <string />
         <key>path</key>
-        <string />
+        <string>obs-studio\bin\64bit</string>
         <key>identifier</key>
         <string />
         <key>arguments</key>
@@ -434,9 +436,9 @@
         <key>autostart</key>
         <false />
         <key>iconInTaskbar</key>
-        <true />
-        <key>runInBackground</key>
         <false />
+        <key>runInBackground</key>
+        <true />
         <key>allowUserToChooseApp</key>
         <false />
         <key>strongKill</key>
@@ -444,11 +446,11 @@
         <key>os</key>
         <integer>0</integer>
         <key>title</key>
-        <string />
+        <string>OBS Studio</string>
         <key>description</key>
         <string />
         <key>executable</key>
-        <string>Zoom.exe</string>
+        <string>OBS</string>
         <key>originalName</key>
         <string />
         <key>windowHandlingProcess</key>
@@ -456,75 +458,9 @@
         <key>path</key>
         <string />
         <key>identifier</key>
-        <string />
-        <key>arguments</key>
-        <array></array>
-        <key>signature</key>
-        <string />
-      </dict>
-      <dict>
-        <key>active</key>
-        <true />
-        <key>autostart</key>
-        <false />
-        <key>iconInTaskbar</key>
-        <true />
-        <key>runInBackground</key>
-        <false />
-        <key>allowUserToChooseApp</key>
-        <false />
-        <key>strongKill</key>
-        <false />
-        <key>os</key>
-        <integer>0</integer>
-        <key>title</key>
-        <string />
-        <key>description</key>
-        <string />
-        <key>executable</key>
-        <string>obs32.exe</string>
-        <key>originalName</key>
-        <string />
-        <key>windowHandlingProcess</key>
-        <string />
-        <key>path</key>
-        <string />
-        <key>identifier</key>
-        <string />
-        <key>arguments</key>
-        <array></array>
-        <key>signature</key>
-        <string />
-      </dict>
-      <dict>
-        <key>active</key>
-        <true />
-        <key>autostart</key>
-        <false />
-        <key>iconInTaskbar</key>
-        <true />
-        <key>runInBackground</key>
-        <false />
-        <key>allowUserToChooseApp</key>
-        <false />
-        <key>strongKill</key>
-        <false />
-        <key>os</key>
-        <integer>0</integer>
-        <key>title</key>
-        <string />
-        <key>description</key>
-        <string />
-        <key>executable</key>
-        <string>obs64.exe</string>
-        <key>originalName</key>
-        <string />
-        <key>windowHandlingProcess</key>
-        <string />
-        <key>path</key>
-        <string />
-        <key>identifier</key>
-        <string />
+        <string>com.obsproject.obs-studio</string>
+        <key>teamIdentifier</key>
+        <string>2MMRE5MTB8</string>
         <key>arguments</key>
         <array></array>
         <key>signature</key>
