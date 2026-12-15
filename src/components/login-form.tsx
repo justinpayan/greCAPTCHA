@@ -125,8 +125,8 @@ export function LoginForm({ next, signup = false }: { next: string; signup?: boo
             {working ? "Working…" : signup ? "Create account" : "Sign in"}
           </button>
         </div>
+        {!signup && <Link className="forgot-password-link" href="/account/forgot-password">Forgot password?</Link>}
       </form>
-      {!signup && <Link className="secondary button-link" href="/account/forgot-password">Forgot password?</Link>}
     </main>
   );
 }

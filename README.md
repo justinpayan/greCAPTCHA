@@ -364,6 +364,12 @@ publishing. greCAPTCHA uses the author's OpenRouter connection for generation an
 grading. Authors connect from their regular browser. Their SEB session only
 authorizes the assigned assessment.
 
+With **Creator pays** and **Creator uploads**, **Require Safe Exam Browser** does
+not create an invitation. Questions are generated straight away, singly or as a
+batch, like any other creator test. Each participant who opens the test's share
+link gets their own SEB-proctored attempt, timed by the test's overall limit,
+which cannot be removed while SEB is required.
+
 Set these variables on the deployed service:
 
 | Variable | Value |

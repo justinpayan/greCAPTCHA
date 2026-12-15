@@ -184,6 +184,11 @@ export async function POST(request: Request) {
     const overallTimeLimitSeconds = overallRaw
       ? z.number().int().min(30).max(21_600).parse(Number(overallRaw))
       : null;
+    // SEB proctoring is timed by the overall limit, as it is for invitations.
+    const requireSeb = form.get("requireSeb") === "true";
+    if (requireSeb && overallTimeLimitSeconds === null) {
+      throw new Error("Set an overall time limit to require Safe Exam Browser.");
+    }
     const blocks = generationConfigSchema.parse(
       JSON.parse(String(form.get("blocks") ?? "[]")),
     );
@@ -226,6 +231,7 @@ export async function POST(request: Request) {
       gradingInstructions,
       blocks,
       takerAllowlist,
+      requireSeb,
     };
     const folderName = String(form.get("folderName") ?? "").trim().slice(0, 100) ||
       (materialKind === "code" ? "Codebase batch" : "Report batch");

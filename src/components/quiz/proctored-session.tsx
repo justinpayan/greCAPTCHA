@@ -100,7 +100,7 @@ export function SebLaunch({ id, authorPays, closed, score, disqualification, fee
         <h1>{closed ? "Assessment submitted" : "Get ready for your assessment"}</h1>
         <p>{closed
           ? "Your answers have been saved. You can finish feedback or check your grading below."
-          : "Complete these steps in your regular browser, then open the assessment in Safe Exam Browser (SEB)."}</p>
+          : "Complete these steps in your regular browser, then open the assessment in Safe\u00a0Exam\u00a0Browser\u00a0(SEB)."}</p>
       </header>
 
       {disqualification && <p className="seb-launch-notice error" role="status">Disqualified · {disqualification}</p>}
@@ -111,19 +111,19 @@ export function SebLaunch({ id, authorPays, closed, score, disqualification, fee
       {!closed && (
         <div className="seb-preparation-grid">
           <section className="seb-launch-card" aria-labelledby="seb-install-heading">
-            <h2 id="seb-install-heading">Install Safe Exam Browser</h2>
-            <p>Install the version specified by your conference for Windows or macOS. If it is already installed, continue to the recording checklist.</p>
+            <h2 id="seb-install-heading"><span className="seb-step-number">1.</span>Install Safe Exam Browser</h2>
+            <p>Install the version specified by your conference for Windows or macOS. If it is already installed, continue to the recording checklist (Step 2).</p>
             <div className="seb-launch-actions">
               <a className="secondary button-link" href="https://safeexambrowser.org/download_en.html" target="_blank" rel="noreferrer">
                 Download Safe Exam Browser
                 <span className="sr-only"> (opens in a new tab)</span>
               </a>
             </div>
-            <p className="seb-launch-hint">Return to this page to launch your assessment.</p>
+            <p className="seb-launch-hint">Return to this page and continue with Step 2.</p>
           </section>
 
           <section className="seb-launch-card" aria-labelledby="seb-recording-heading">
-            <h2 id="seb-recording-heading">Record your room and equipment</h2>
+            <h2 id="seb-recording-heading"><span className="seb-step-number">2.</span>Record your room and equipment</h2>
             <p>Start recording on a separate device, such as your phone. Keep it recording throughout the assessment.</p>
             <ul className="seb-recording-checklist">
               <li>Show a full 360° view of your room.</li>
@@ -140,13 +140,23 @@ export function SebLaunch({ id, authorPays, closed, score, disqualification, fee
 
       {(!closed || feedbackPending) && (
         <section className="seb-launch-card seb-launch-entry" aria-labelledby="seb-launch-heading">
-          <h2 id="seb-launch-heading">{closed ? "Finish your feedback in SEB" : "Open your assessment"}</h2>
+          <h2 id="seb-launch-heading">
+            {/* After submission this is the only step left, so it is not numbered. */}
+            {closed ? "Finish your feedback in SEB" : <><span className="seb-step-number">3.</span>Open your assessment</>}
+          </h2>
           <p>{closed
             ? "Prepare a launch link, then select Launch in SEB to return to the feedback screen."
             : "Save your work and close other applications. Prepare a launch link below, then select Launch in SEB. If your browser asks to open Safe Exam Browser, allow it."}</p>
           {!closed && (
             <div className="seb-launch-expectations">
-              <p>When you launch the exam, you will first use your recording device to film yourself beginning the assessment. You will then have up to five minutes to set up your recording device to record yourself during the exam. Frame your head, torso, computer, and monitor. You must record audio as well as video. You may not talk during the assessment.</p>
+              <p>When you launch the exam:</p>
+              <ul>
+                <li>You will first use your recording device to film yourself beginning the assessment.</li>
+                <li>You will then have up to five minutes to set up your recording device to record yourself during the exam.</li>
+                <li>Frame your head, torso, computer, and monitor.</li>
+                <li>You must record audio as well as video.</li>
+                <li>You may not talk during the assessment.</li>
+              </ul>
             </div>
           )}
           <div className="seb-launch-actions">

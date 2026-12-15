@@ -1467,9 +1467,10 @@ textarea.control {
   font-size: 1.05rem;
 }
 
+/* The steps run one after another, each across the full width: never two side by side. */
 .seb-preparation-grid {
   display: grid;
-  grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.15fr);
+  grid-template-columns: minmax(0, 1fr);
   gap: 24px;
 }
 
@@ -1490,6 +1491,33 @@ textarea.control {
   font-size: 1.2rem;
   line-height: 1.35;
   letter-spacing: -0.02em;
+}
+
+/* Read out by screen readers but not shown, such as "(opens in a new tab)". */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+/* "1.", "2.", "3." before each step's heading, as a filled badge so the order reads at a glance. */
+.seb-step-number {
+  display: inline-grid;
+  place-items: center;
+  min-width: 1.9em;
+  height: 1.9em;
+  margin-right: 12px;
+  border-radius: 999px;
+  padding: 0 6px;
+  color: white;
+  background: var(--green);
+  font-size: 0.85em;
+  font-weight: 800;
+  letter-spacing: 0;
+  vertical-align: 1px;
 }
 
 .seb-launch-actions {
@@ -1565,7 +1593,18 @@ textarea.control {
   gap: 12px;
   padding: 20px;
   border-radius: 12px;
-  background: var(--green-soft);
+  /* A light tint of the theme's amber: what to expect on launch is a caution, not a confirmation. */
+  background: #fbecdc;
+}
+
+.seb-launch-expectations ul {
+  margin: 0;
+  padding-left: 22px;
+  list-style: disc;
+}
+
+.seb-launch-expectations li + li {
+  margin-top: 6px;
 }
 
 .seb-launch-fallback {
@@ -1833,6 +1872,24 @@ details.seb-payment-settings {
 
 .auth-shell .login-card .submit-row {
   margin-top: 6px;
+}
+
+/* A plain text link under the account actions, left-aligned with them. */
+.auth-shell .login-card .forgot-password-link {
+  justify-self: start;
+  margin-top: -8px;
+  /* Pulls the card's bottom padding in under the link. */
+  margin-bottom: -14px;
+  margin-left: 5px;
+  color: var(--green-dark);
+  font-size: 0.82rem;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.auth-shell .login-card .forgot-password-link:hover {
+  color: var(--green);
 }
 
 .auth-shell .login-card .hint a {
@@ -2244,7 +2301,10 @@ details.seb-payment-settings {
 
 .set-save-row {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   justify-content: flex-end;
+  gap: 12px;
   margin-top: 18px;
 }
 
@@ -5093,6 +5153,284 @@ mark.evidence:focus-visible {
   border-left: 5px solid var(--workflow);
 }
 
+/* ---- Dropdown menu ---------------------------------------------------------------------------- */
+
+.dropdown-menu {
+  position: relative;
+  display: inline-block;
+}
+
+.dropdown-menu-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Cards that clip their corners would also clip an open menu. */
+.created-test:has(.dropdown-menu-list) {
+  overflow: visible;
+}
+
+.dropdown-menu-caret {
+  font-size: 0.75em;
+}
+
+.dropdown-menu-list {
+  position: absolute;
+  z-index: 20;
+  top: calc(100% + 6px);
+  right: 0;
+  display: grid;
+  min-width: 200px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 5px;
+  background: white;
+  box-shadow: var(--shadow);
+}
+
+.dropdown-menu-list button {
+  border: 0;
+  border-radius: 8px;
+  padding: 9px 12px;
+  color: var(--ink);
+  background: transparent;
+  font-size: 0.85rem;
+  font-weight: 650;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.dropdown-menu-list button:hover:not(:disabled),
+.dropdown-menu-list button:focus-visible {
+  outline: none;
+  background: var(--green-soft);
+}
+
+.dropdown-menu-list button:disabled {
+  color: var(--muted);
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+/* ---- Test folders (batch-created tests) ------------------------------------------------------ */
+
+/* A folder holds many tests, so it reads apart from single tests in the list: its own colour on
+   the edge and header, and a tag before its name. */
+.test-folder {
+  --folder: #0b6e8a;
+  --folder-tint: #e3f1f5;
+  border-left: 5px solid var(--folder);
+}
+
+.test-folder > .created-test-parent {
+  background: var(--folder-tint);
+}
+
+.folder-tag {
+  display: inline-block;
+  margin-left: 8px;
+  border-radius: 999px;
+  padding: 2px 9px;
+  color: white;
+  background: var(--folder);
+  font-size: 0.72rem;
+  font-weight: 760;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  vertical-align: 2px;
+}
+
+.test-folder > .created-test-panel {
+  gap: 12px;
+}
+
+/* The upload controls sit in a card of their own, set apart from the folder's tests below. */
+.folder-uploads {
+  display: grid;
+  gap: 14px;
+  margin-bottom: 10px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 16px 18px 18px;
+  background: white;
+}
+
+.folder-section-heading {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.8rem;
+  font-weight: 760;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.folder-items-heading {
+  margin-top: 8px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+
+.folder-upload-form fieldset {
+  display: grid;
+  gap: 12px;
+  align-content: start;
+  min-width: 0;
+  margin: 0;
+  border: 0;
+  padding: 0;
+}
+
+@media (max-width: 760px) {
+  .folder-uploads > .form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Both label rows are as tall as the PDF/link choice, so the two pickers and buttons line up. */
+.folder-upload-form .field > label,
+.folder-upload-form .manuscript-inline {
+  display: flex;
+  align-items: center;
+  min-height: 34px;
+}
+
+/* Both upload buttons share one size rather than one stretching across its column. */
+.folder-upload-form button[type="submit"] {
+  justify-self: start;
+  min-width: 170px;
+}
+
+/* The PDF/link choice on one line with the field's label. */
+.manuscript-inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+}
+
+.folder-item {
+  padding: 6px 16px;
+}
+
+/* The title on the left and its buttons on the right, on one line while there is room. */
+.folder-item > summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  padding: 2px 0;
+  cursor: pointer;
+  font-weight: 700;
+  list-style: none;
+}
+
+.folder-item > summary::-webkit-details-marker {
+  display: none;
+}
+
+/* A flex summary loses the browser's own triangle, so the title draws one. */
+.folder-item-title::before {
+  content: "▸";
+  display: inline-block;
+  width: 1.1em;
+  transition: transform 150ms;
+}
+
+.folder-item[open] .folder-item-title::before {
+  transform: rotate(90deg);
+}
+
+.folder-item > summary > .catalog-actions {
+  cursor: default;
+}
+
+.folder-item[open] > summary {
+  margin-bottom: 10px;
+}
+
+/* A test's attempts as a compact sheet: plain rows on a light grid, alternate rows shaded, and
+   the actions as small text links rather than buttons. */
+.attempt-sheet {
+  width: 100%;
+  margin-top: 8px;
+  margin-bottom: 8px;
+  border: 1px solid var(--line);
+  border-collapse: collapse;
+  font-size: 0.85rem;
+  font-weight: 500;
+}
+
+.attempt-sheet th,
+.attempt-sheet td {
+  border: 1px solid var(--line);
+  padding: 6px 10px;
+  text-align: left;
+  vertical-align: middle;
+}
+
+.attempt-sheet th {
+  color: var(--muted);
+  background: var(--paper);
+  font-size: 0.75rem;
+  font-weight: 760;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+
+.attempt-sheet tbody tr {
+  background: var(--folder-tint, #f4f7f6);
+}
+
+.attempt-sheet tbody tr:nth-child(even) {
+  background: white;
+}
+
+.attempt-sheet-actions {
+  white-space: nowrap;
+}
+
+.attempt-sheet-actions .error {
+  margin: 4px 0 0;
+  white-space: normal;
+}
+
+.link-action {
+  border: 0;
+  padding: 0;
+  color: var(--green-dark);
+  background: none;
+  font: inherit;
+  font-size: 0.8rem;
+  font-weight: 650;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.link-action + .link-action {
+  margin-left: 12px;
+}
+
+.link-action:hover:not(:disabled) {
+  color: var(--green);
+}
+
+.link-action:disabled {
+  color: var(--muted);
+  cursor: not-allowed;
+  text-decoration: none;
+  opacity: 0.6;
+}
+
+.link-action.danger {
+  color: var(--danger);
+}
+
+.attempt-sheet-empty {
+  margin: 8px 0 0;
+}
+
 /* ---- Selecting created tests for export and print ------------------------------------------- */
 
 .catalog-toolbar-actions {
@@ -5101,6 +5439,20 @@ mark.evidence:focus-visible {
   align-items: center;
   justify-content: flex-end;
   gap: 8px 10px;
+}
+
+/* Select all, then the test and attempt count, on one line. Indented so the box lines up with
+   each row's own box below: the rows' 5px coloured edge plus their 16px padding. Without Select
+   all, the count keeps the toolbar's own edge. */
+.catalog-toolbar-start {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+}
+
+.catalog-toolbar-start:has(> .select-all-tests) {
+  padding-left: 21px;
 }
 
 .select-all-tests {

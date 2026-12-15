@@ -115,6 +115,7 @@ export async function getQuestionSetOverview(id: string, ownerUserId: string): P
     pdfEngine: set.pdfEngine,
     materialKind: set.materialKind === "code" ? "code" : "pdf",
     overallTimeLimitSeconds: set.overallTimeLimitSeconds,
+    requireSeb: set.requireSeb,
     attemptCount: attemptTotal?.total ?? 0,
     createdAt: set.createdAt,
         takerAllowlist: readStoredAllowlist(set.takerAllowlistJson),
@@ -169,11 +170,19 @@ export async function setQuestionSetOverallLimit(
     throw new Error("An overall limit must be between 30 seconds and 6 hours.");
   }
 
+  // The SEB exam clock runs on this limit; without one a proctored attempt would end at once.
   const updated = await db
     .update(questionSets)
     .set({ overallTimeLimitSeconds: seconds })
-    .where(and(eq(questionSets.id, id), eq(questionSets.ownerUserId, ownerUserId)))
+    .where(and(eq(questionSets.id, id), eq(questionSets.ownerUserId, ownerUserId),
+      ...(seconds === null ? [eq(questionSets.requireSeb, false)] : [])))
     .run();
+  if (updated.changes !== 1 && seconds === null) {
+    const proctored = await db.select({ id: questionSets.id }).from(questionSets)
+      .where(and(eq(questionSets.id, id), eq(questionSets.ownerUserId, ownerUserId),
+        eq(questionSets.requireSeb, true))).get();
+    if (proctored) throw new Error("A test that requires Safe Exam Browser needs an overall time limit.");
+  }
   if (updated.changes !== 1) throw new Error("Question set not found.");
 
   const active = await db
@@ -348,6 +357,21 @@ export async function resetAttempt(id: string, ownerUserId: string): Promise<{
       linkEnabled: Boolean(attempt.takerUserId),
       overallTimeLimitSeconds: set.overallTimeLimitSeconds,
     }).where(eq(attempts.id, id)).run();
+    // A proctored attempt's clock and SEB session live on its submission row. Left as they
+    // were, the rerun would start with the old exam already over.
+    tx.update(conferenceSubmissions).set({
+      launchHash: null,
+      launchExpiresAt: null,
+      sebSessionHash: null,
+      sebSessionExpiresAt: null,
+      sebFinishedAt: null,
+      setupEndsAt: null,
+      examStartedAt: null,
+      lastCheckInAt: null,
+      recoveredOutages: 0,
+      disqualification: null,
+      updatedAt: new Date().toISOString(),
+    }).where(and(eq(conferenceSubmissions.attemptId, id), eq(conferenceSubmissions.requireSeb, true))).run();
     return { answersCleared: cleared.changes, overallTimeLimitSeconds: set.overallTimeLimitSeconds };
   }, { behavior: "immediate" });
 }

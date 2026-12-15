@@ -58,6 +58,8 @@ export type GenerationJobPayload = {
   gradingInstructions?: string;
   blocks: QuestionBlockConfig[];
   takerAllowlist?: string[] | null;
+  /** Proctor every share-link taker in Safe Exam Browser. Absent on older jobs, which did not. */
+  requireSeb?: boolean;
 };
 
 export async function executeGeneration(
@@ -200,6 +202,7 @@ export async function executeGeneration(
       questionsJson: JSON.stringify(orderQuestions(questions)),
       takerAllowlistJson: serializeAllowlist(payload.takerAllowlist ?? null),
       gradingInstructions: payload.gradingInstructions?.trim() || null,
+      requireSeb: payload.requireSeb === true,
       createdAt: new Date().toISOString(),
     }).run();
   });

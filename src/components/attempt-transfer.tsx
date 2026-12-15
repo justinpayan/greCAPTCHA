@@ -12,18 +12,24 @@ import { draftHasAnswer, type DraftAnswer, type QuestionSetOverview, type QuizCh
 import { MAX_PDF_BYTES, MAX_PDF_LABEL, MAX_UPLOAD_BYTES, MAX_UPLOAD_LABEL } from "@/lib/uploads";
 import { userFacingMessage } from "@/lib/user-facing-error";
 
-export function AttemptJsonExport({ attemptId }: { attemptId: string }) {
-  return <AttemptExport attemptId={attemptId} format="JSON" />;
+/** `className` restyles the button, e.g. as a text link in a table row; it defaults to a button. */
+export function AttemptJsonExport({ attemptId, className }: { attemptId: string; className?: string }) {
+  return <AttemptExport attemptId={attemptId} format="JSON" className={className} />;
 }
 
-export function AttemptPdfExport({ attemptId, graded }: { attemptId: string; graded: boolean }) {
-  return <AttemptExport attemptId={attemptId} format="PDF" disabled={!graded} />;
+export function AttemptPdfExport({ attemptId, graded, className }: {
+  attemptId: string;
+  graded: boolean;
+  className?: string;
+}) {
+  return <AttemptExport attemptId={attemptId} format="PDF" disabled={!graded} className={className} />;
 }
 
-function AttemptExport({ attemptId, format, disabled = false }: {
+function AttemptExport({ attemptId, format, disabled = false, className = "secondary" }: {
   attemptId: string;
   format: "JSON" | "PDF";
   disabled?: boolean;
+  className?: string;
 }) {
   const [downloading, setDownloading] = useState(false);
   const [error, setError] = useState("");
@@ -45,7 +51,7 @@ function AttemptExport({ attemptId, format, disabled = false }: {
 
   return (
     <>
-      <button className="secondary" type="button" disabled={disabled || downloading}
+      <button className={className} type="button" disabled={disabled || downloading}
         title={disabled ? "Grade this attempt to export its report." : undefined}
         onClick={() => void download()}>
         {downloading ? "Exporting…" : `Export ${format}`}

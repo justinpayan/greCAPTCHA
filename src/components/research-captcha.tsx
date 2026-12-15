@@ -37,6 +37,7 @@ import { ManuscriptField } from "@/components/manuscript-field";
 import { ProfessorOpenRouterPanel } from "@/components/professor-openrouter-panel";
 import { ToastStack, type ToastItem } from "@/components/toast-stack";
 import { SetOverview } from "@/components/set-overview";
+import { DropdownMenu } from "@/components/dropdown-menu";
 import { TestFolder } from "@/components/test-folder";
 import { TemplateTransfer } from "@/components/template-transfer";
 import { MaterialTag } from "@/components/material-tag";
@@ -553,6 +554,7 @@ export function ResearchCaptcha({
   const [createdTests, setCreatedTests] = useState<CreatedTestEntry[]>([]);
   // Tests ticked in Tests You've Created for CSV and PDF downloads.
   const [selectedTestIds, setSelectedTestIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [deletingSelected, setDeletingSelected] = useState(false);
   const [preparingPdfs, setPreparingPdfs] = useState(false);
   // A deleted test leaves the selection, so "Print selected" never counts a test that is gone.
   useEffect(() => {
@@ -1124,32 +1126,73 @@ export function ResearchCaptcha({
     }
     setError("");
     try {
-      const isTemplate =
-        test.apiKeyPayer !== "creator" || test.materialUploader !== "creator";
-      const endpoint =
-        !isTemplate
-          ? `/api/question-sets/${encodeURIComponent(test.id)}`
-          : `/api/templates/${encodeURIComponent(test.id)}`;
-      const response = await fetch(endpoint, { method: "DELETE" });
-      const payload = await response.json();
-      if (!response.ok) throw new Error(payload.error ?? "Unable to delete the test.");
-      if (isTemplate) {
-        setTemplates((current) => current.filter((template) => template.id !== test.id));
-        if (templateId === test.id) setTemplateId("");
-      }
-      setExpandedTestIds((current) => {
-        const next = new Set(current);
-        next.delete(test.id);
-        return next;
-      });
-      setAllowlistOpenTestIds((current) => {
-        const next = new Set(current);
-        next.delete(test.id);
-        return next;
-      });
+      await removeCreatedTest(test);
       await refreshCatalog();
     } catch (caught) {
       setError(userFacingMessage(caught, "Unable to delete the test."));
+    }
+  }
+
+  /** Deletes one created test, invitation, or folder without asking, and forgets its UI state. */
+  async function removeCreatedTest(test: CreatedTestEntry) {
+    const isTemplate =
+      !test.children && (test.apiKeyPayer !== "creator" || test.materialUploader !== "creator");
+    const endpoint = test.children
+      ? `/api/test-folders/${encodeURIComponent(test.id)}`
+      : isTemplate
+        ? `/api/templates/${encodeURIComponent(test.id)}`
+        : `/api/question-sets/${encodeURIComponent(test.id)}`;
+    const response = await fetch(endpoint, { method: "DELETE" });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.error ?? "Unable to delete the test.");
+    if (isTemplate) {
+      setTemplates((current) => current.filter((template) => template.id !== test.id));
+      if (templateId === test.id) setTemplateId("");
+    }
+    const without = (current: ReadonlySet<string>) => {
+      const next = new Set(current);
+      next.delete(test.id);
+      return next;
+    };
+    setExpandedTestIds(without);
+    setAllowlistOpenTestIds(without);
+    setSelectedTestIds(without);
+  }
+
+  async function deleteSelectedTests() {
+    const selected = testsToActOn();
+    if (selected.length === 0) return;
+    const attemptCount = selected.reduce((total, test) => total + test.attempts.length, 0);
+    const folderCount = selected.filter((test) => test.children).length;
+    const folderTests = selected.reduce((total, test) => total + (test.children?.length ?? 0), 0);
+    const details = [
+      folderCount
+        ? `This includes ${folderCount} ${folderCount === 1 ? "folder" : "folders"} with ${folderTests} ${
+            folderTests === 1 ? "test" : "tests"
+          } and any pending uploads.`
+        : "",
+      attemptCount
+        ? `This also permanently deletes ${attemptCount} ${
+            attemptCount === 1 ? "attempt" : "attempts"
+          }, including every answer, grade, timing, and feedback entry.`
+        : "No attempts or response data are attached to them.",
+    ].filter(Boolean).join(" ");
+    const what = `${selected.length} selected ${selected.length === 1 ? "test" : "tests"}`;
+    if (!window.confirm(`Delete the ${what}?\n\n${details}\n\nThis cannot be undone.`)) return;
+    setDeletingSelected(true);
+    setError("");
+    const failed: string[] = [];
+    for (const test of selected) {
+      try {
+        await removeCreatedTest(test);
+      } catch (caught) {
+        failed.push(`${test.name}: ${userFacingMessage(caught, "Unable to delete the test.")}`);
+      }
+    }
+    await refreshCatalog().catch(() => undefined);
+    setDeletingSelected(false);
+    if (failed.length) {
+      setError(`${failed.length} of ${selected.length} could not be deleted.\n${failed.join("\n")}`);
     }
   }
 
@@ -1790,6 +1833,7 @@ export function ResearchCaptcha({
     form.set("gradingInstructions", config.gradingInstructions ?? "");
     form.set("apiKeyPayer", apiKeyPayer);
     form.set("materialUploader", materialUploader);
+    form.set("requireSeb", String(config.requireSeb === true));
     if (templateId) form.set("sourceTemplateId", templateId);
   }
 
@@ -2163,7 +2207,7 @@ export function ResearchCaptcha({
           <p>
             {batchNotice.created.length} of{" "}
             {batchNotice.created.length + batchNotice.failed.length}{" "}
-            {apiKeyPayer === "creator" && materialUploader === "creator" && !requireSeb
+            {apiKeyPayer === "creator" && materialUploader === "creator"
               ? "assessments"
               : "invitations"}{" "}
             created.{" "}
@@ -2557,59 +2601,66 @@ export function ResearchCaptcha({
           </div>
 
           <div className="catalog-toolbar">
-            <span className="hint">
-              {mode === "mine"
-                  ? `${myAssessments.length} ${myAssessments.length === 1 ? "assessment" : "assessments"}`
-                  : `${createdTests.length} ${
-                      createdTests.length === 1 ? "test" : "tests"
-                    } · ${createdTests.reduce(
-                      (total, test) => total + test.attempts.length,
-                      0,
-                    )} attempts`}
-            </span>
+            <div className="catalog-toolbar-start">
+              {mode === "resume" && visibleCreatedTests.length > 0 && (
+                <label className="select-all-tests">
+                  <input
+                    type="checkbox"
+                    checked={visibleCreatedTests.every((test) => selectedTestIds.has(test.id))}
+                    onChange={(event) =>
+                      setSelectedTestIds(
+                        event.target.checked
+                          ? new Set([
+                              ...selectedTestIds,
+                              ...visibleCreatedTests.map((test) => test.id),
+                            ])
+                          : new Set(),
+                      )
+                    }
+                  />
+                  Select all
+                </label>
+              )}
+              <span className="hint">
+                {mode === "mine"
+                    ? `${myAssessments.length} ${myAssessments.length === 1 ? "assessment" : "assessments"}`
+                    : `${createdTests.length} ${
+                        createdTests.length === 1 ? "test" : "tests"
+                      } · ${createdTests.reduce(
+                        (total, test) => total + test.attempts.length,
+                        0,
+                      )} attempts`}
+              </span>
+            </div>
             {mode === "resume" && (
               <div className="catalog-toolbar-actions">
-                {visibleCreatedTests.length > 0 && (
-                  <label className="select-all-tests">
-                    <input
-                      type="checkbox"
-                      checked={visibleCreatedTests.every((test) => selectedTestIds.has(test.id))}
-                      onChange={(event) =>
-                        setSelectedTestIds(
-                          event.target.checked
-                            ? new Set([
-                                ...selectedTestIds,
-                                ...visibleCreatedTests.map((test) => test.id),
-                              ])
-                            : new Set(),
-                        )
-                      }
-                    />
-                    Select all
-                  </label>
-                )}
-                <button
-                  className="secondary"
-                  type="button"
-                  // Greyed out until a test is ticked, and while the ticked ones have no attempts.
-                  disabled={testsToActOn().every((test) => test.attempts.length === 0)}
-                  title={
-                    selectedTestIds.size
-                      ? "Every attempt on the selected tests, as one CSV file."
-                      : "Select one or more tests to export their attempts."
-                  }
-                  onClick={exportAttempts}
-                >
-                  Export selected as CSV
-                </button>
-                <button
-                  className="secondary"
-                  type="button"
+                <DropdownMenu
+                  label={preparingPdfs ? "Preparing PDFs…" : "Export selected"}
                   disabled={selectedTestIds.size === 0 || preparingPdfs}
-                  title={selectedTestIds.size ? undefined : "Select one or more tests to download."}
-                  onClick={() => void downloadSelectedPdfs()}
+                  title={selectedTestIds.size ? undefined : "Select one or more tests to export."}
+                  items={[
+                    {
+                      label: "Question PDFs",
+                      onSelect: () => void downloadSelectedPdfs(),
+                      title: "The selected tests' question sets, as a ZIP of PDFs.",
+                    },
+                    {
+                      label: "Attempts as CSV",
+                      onSelect: exportAttempts,
+                      // Unavailable while none of the ticked tests has an attempt.
+                      disabled: testsToActOn().every((test) => test.attempts.length === 0),
+                      title: "Every attempt on the selected tests, as one CSV file.",
+                    },
+                  ]}
+                />
+                <button
+                  className="secondary danger"
+                  type="button"
+                  disabled={selectedTestIds.size === 0 || deletingSelected}
+                  title={selectedTestIds.size ? undefined : "Select one or more tests to delete."}
+                  onClick={() => void deleteSelectedTests()}
                 >
-                  {preparingPdfs ? "Preparing PDFs…" : "Download selected PDFs"}
+                  {deletingSelected ? "Deleting…" : "Delete selected"}
                 </button>
               </div>
             )}
@@ -2952,7 +3003,7 @@ export function ResearchCaptcha({
                 `Finish the fixed rubric of ${unfinished.name.trim() || `family ${index + 1}`} first: its problems are listed under the rubric.`,
               );
             }
-            if (apiKeyPayer === "creator" && materialUploader === "creator" && !requireSeb) {
+            if (apiKeyPayer === "creator" && materialUploader === "creator") {
               return isBatch ? generateBatch(event, config) : generateSet(event, config);
             }
             return isBatch
@@ -2979,7 +3030,7 @@ export function ResearchCaptcha({
                         ? apiKeyPayer === "taker"
                           ? "Each test is named with this, followed by its manuscript's file name. Test takers don't see it."
                           : "Each test is named with this, followed by its manuscript's file name. Test takers don't see it. Leave blank to name each test after its PDF."
-                        : apiKeyPayer === "taker" || materialUploader === "taker" || requireSeb
+                        : apiKeyPayer === "taker" || materialUploader === "taker"
                           ? "Identifies this test on your dashboard. Test takers don't see it."
                           : "Identifies this test on your dashboard. Test takers don't see it. Leave blank to use the PDF filename; you can rename it later."
                     }
@@ -3107,7 +3158,7 @@ export function ResearchCaptcha({
               <input type="checkbox" checked={requireSeb} onChange={(event) => setRequireSeb(event.target.checked)} />
               Require Safe Exam Browser
             </label>
-            {requireSeb && <p className="hint">Set an overall time limit. This creates an invitation for each participant to take the assessment in SEB. {apiKeyPayer === "creator" ? "Your connected OpenRouter account pays for generation and grading; participants do not need an API key." : "Participants connect OpenRouter before launching SEB."}</p>}
+            {requireSeb && <p className="hint">Set an overall time limit. {apiKeyPayer === "creator" && materialUploader === "creator" ? "Questions are generated now, as usual. Each participant who opens the test link takes it in SEB. Your connected OpenRouter account pays for generation and grading." : `This creates an invitation for each participant to take the assessment in SEB. ${apiKeyPayer === "creator" ? "Your connected OpenRouter account pays for generation and grading; participants do not need an API key." : "Participants connect OpenRouter before launching SEB."}`}</p>}
           </div>
 
           {mode === "custom" && (
@@ -3528,7 +3579,7 @@ export function ResearchCaptcha({
 
           <div className="submit-row">
             {apiKeyPayer === "creator" &&
-              materialUploader === "creator" && !requireSeb &&
+              materialUploader === "creator" &&
               failedGenerationJobId && (
               <button
                 className="secondary"
@@ -3546,17 +3597,17 @@ export function ResearchCaptcha({
                 working ||
                 !selectedModel ||
                 blocks.length === 0 ||
-                ((apiKeyPayer === "taker" || materialUploader === "taker" || requireSeb) &&
+                ((apiKeyPayer === "taker" || materialUploader === "taker") &&
                   !setName.trim())
               }
             >
               {working
                 ? isBatch
                   ? generationStatus || "Preparing uploads…"
-                  : apiKeyPayer === "taker" || materialUploader === "taker" || requireSeb
+                  : apiKeyPayer === "taker" || materialUploader === "taker"
                     ? "Publishing invitation…"
                     : generationStatus || "Preparing upload…"
-                : apiKeyPayer === "taker" || materialUploader === "taker" || requireSeb
+                : apiKeyPayer === "taker" || materialUploader === "taker"
                   ? isBatch
                     ? "Create invitations"
                     : "Create and copy invitation"
