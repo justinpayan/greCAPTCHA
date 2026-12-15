@@ -1467,9 +1467,10 @@ textarea.control {
   font-size: 1.05rem;
 }
 
+/* The steps run one after another, each across the full width: never two side by side. */
 .seb-preparation-grid {
   display: grid;
-  grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.15fr);
+  grid-template-columns: minmax(0, 1fr);
   gap: 24px;
 }
 
@@ -1490,6 +1491,33 @@ textarea.control {
   font-size: 1.2rem;
   line-height: 1.35;
   letter-spacing: -0.02em;
+}
+
+/* Read out by screen readers but not shown, such as "(opens in a new tab)". */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+/* "1.", "2.", "3." before each step's heading, as a filled badge so the order reads at a glance. */
+.seb-step-number {
+  display: inline-grid;
+  place-items: center;
+  min-width: 1.9em;
+  height: 1.9em;
+  margin-right: 12px;
+  border-radius: 999px;
+  padding: 0 6px;
+  color: white;
+  background: var(--green);
+  font-size: 0.85em;
+  font-weight: 800;
+  letter-spacing: 0;
+  vertical-align: 1px;
 }
 
 .seb-launch-actions {
@@ -1565,7 +1593,18 @@ textarea.control {
   gap: 12px;
   padding: 20px;
   border-radius: 12px;
-  background: var(--green-soft);
+  /* A light tint of the theme's amber: what to expect on launch is a caution, not a confirmation. */
+  background: #fbecdc;
+}
+
+.seb-launch-expectations ul {
+  margin: 0;
+  padding-left: 22px;
+  list-style: disc;
+}
+
+.seb-launch-expectations li + li {
+  margin-top: 6px;
 }
 
 .seb-launch-fallback {
@@ -5402,14 +5441,14 @@ mark.evidence:focus-visible {
   gap: 8px 10px;
 }
 
-/* The test and attempt count, with Select all beneath it and starting at the same edge. Both are
-   indented so the box lines up with each row's own box below: the rows' 5px coloured edge plus
-   their 16px padding. Without Select all, the count keeps the toolbar's own edge. */
+/* Select all, then the test and attempt count, on one line. Indented so the box lines up with
+   each row's own box below: the rows' 5px coloured edge plus their 16px padding. Without Select
+   all, the count keeps the toolbar's own edge. */
 .catalog-toolbar-start {
   display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
 }
 
 .catalog-toolbar-start:has(> .select-all-tests) {

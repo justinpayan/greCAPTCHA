@@ -2602,16 +2602,6 @@ export function ResearchCaptcha({
 
           <div className="catalog-toolbar">
             <div className="catalog-toolbar-start">
-              <span className="hint">
-                {mode === "mine"
-                    ? `${myAssessments.length} ${myAssessments.length === 1 ? "assessment" : "assessments"}`
-                    : `${createdTests.length} ${
-                        createdTests.length === 1 ? "test" : "tests"
-                      } · ${createdTests.reduce(
-                        (total, test) => total + test.attempts.length,
-                        0,
-                      )} attempts`}
-              </span>
               {mode === "resume" && visibleCreatedTests.length > 0 && (
                 <label className="select-all-tests">
                   <input
@@ -2631,6 +2621,16 @@ export function ResearchCaptcha({
                   Select all
                 </label>
               )}
+              <span className="hint">
+                {mode === "mine"
+                    ? `${myAssessments.length} ${myAssessments.length === 1 ? "assessment" : "assessments"}`
+                    : `${createdTests.length} ${
+                        createdTests.length === 1 ? "test" : "tests"
+                      } · ${createdTests.reduce(
+                        (total, test) => total + test.attempts.length,
+                        0,
+                      )} attempts`}
+              </span>
             </div>
             {mode === "resume" && (
               <div className="catalog-toolbar-actions">
