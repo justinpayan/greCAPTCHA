@@ -5,6 +5,7 @@ import { AdministratorContact } from "@/components/quiz/administrator-contact";
 import { Brand } from "@/components/brand";
 import { OpenRouterKeyPanel } from "@/components/openrouter-key-panel";
 import { completeOpenRouterOAuth, validateBrowserOpenRouterKey, type KeySource } from "@/lib/openrouter-browser-key";
+import { SEB_SETUP_SECONDS } from "@/lib/proctoring-clock";
 import { ParticipantSession } from "./participant-session";
 import { ResultView } from "./quiz-workspace";
 import type { AssessmentResult, AttemptIntro } from "@/lib/quiz";
@@ -21,7 +22,18 @@ async function requestAction(id: string, action: string, fields = {}) {
   return payload;
 }
 
-export function SebLaunch({ id, authorPays, closed, score, disqualification, feedbackPending, administratorEmail }: {
+const FREE_ZOOM_MEETING_SECONDS = 40 * 60;
+
+function formatAssessmentLimit(seconds: number | null) {
+  if (seconds === null) return "No time limit";
+  const minutes = Math.floor(seconds / 60);
+  const remainder = seconds % 60;
+  if (!minutes) return `${remainder} seconds`;
+  if (remainder) return `${minutes} min ${remainder} sec`;
+  return minutes === 1 ? "1 minute" : `${minutes} minutes`;
+}
+
+export function SebLaunch({ id, authorPays, closed, score, disqualification, feedbackPending, administratorEmail, overallTimeLimitSeconds }: {
   id: string;
   authorPays: boolean;
   closed: boolean;
@@ -29,14 +41,16 @@ export function SebLaunch({ id, authorPays, closed, score, disqualification, fee
   disqualification: string | null;
   feedbackPending: boolean;
   administratorEmail?: string | null;
+  overallTimeLimitSeconds: number | null;
 }) {
-  const [confirmed, setConfirmed] = useState(false);
   const [launch, setLaunch] = useState<{ link: string; download: string; code: string }>();
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [key, setKey] = useState("");
   const [keySource, setKeySource] = useState<KeySource>("paste");
   const [working, setWorking] = useState<"launch" | "connect" | null>(null);
+  const useLongerRecording = overallTimeLimitSeconds === null ||
+    overallTimeLimitSeconds + SEB_SETUP_SECONDS > FREE_ZOOM_MEETING_SECONDS;
   useEffect(() => {
     if (!launch) return;
     let active = true;
@@ -80,7 +94,7 @@ export function SebLaunch({ id, authorPays, closed, score, disqualification, fee
     setMessage("");
     try {
       if (action === "launch") {
-        setLaunch(await requestAction(id, action, { checklist: confirmed }));
+        setLaunch(await requestAction(id, action));
       } else {
         const value = keySource === "oauth" ? (await validateBrowserOpenRouterKey()).key : key;
         await requestAction(id, action, { key: value });
@@ -101,6 +115,11 @@ export function SebLaunch({ id, authorPays, closed, score, disqualification, fee
         <p>{closed
           ? "Your answers have been saved. You can finish feedback or check your grading below."
           : "Complete these steps in your regular browser, then open the assessment in Safe\u00a0Exam\u00a0Browser\u00a0(SEB)."}</p>
+        {!closed && <p><strong>Assessment time limit</strong> · {formatAssessmentLimit(overallTimeLimitSeconds)}. You’ll have up to {SEB_SETUP_SECONDS / 60} additional minutes for setup before the exam.</p>}
+        {!closed && <a className="seb-guide-link" href="/seb-guide#test-takers" target="_blank" rel="noreferrer">
+          Read the Safe Exam Browser workflow guide
+          <span className="sr-only"> (opens in a new tab)</span>
+        </a>}
       </header>
 
       {disqualification && <p className="seb-launch-notice error" role="status">Disqualified · {disqualification}</p>}
@@ -109,33 +128,40 @@ export function SebLaunch({ id, authorPays, closed, score, disqualification, fee
       {error && <p className="seb-launch-notice error" role="alert">{error}</p>}
 
       {!closed && (
-        <div className="seb-preparation-grid">
-          <section className="seb-launch-card" aria-labelledby="seb-install-heading">
-            <h2 id="seb-install-heading"><span className="seb-step-number">1.</span>Install Safe Exam Browser</h2>
-            <p>Install the version specified by your conference for Windows or macOS. If it is already installed, continue to the recording checklist (Step 2).</p>
-            <div className="seb-launch-actions">
-              <a className="secondary button-link" href="https://safeexambrowser.org/download_en.html" target="_blank" rel="noreferrer">
-                Download Safe Exam Browser
-                <span className="sr-only"> (opens in a new tab)</span>
-              </a>
-            </div>
-            <p className="seb-launch-hint">Return to this page and continue with Step 2.</p>
-          </section>
+        <section className="seb-launch-card" aria-labelledby="seb-install-heading">
+          <h2 id="seb-install-heading"><span className="seb-step-number">1.</span>Install Safe Exam Browser</h2>
+          <p>Install the latest version for Windows or macOS.</p>
+          <div className="seb-launch-actions">
+            <a className="secondary button-link" href="https://safeexambrowser.org/download_en.html" target="_blank" rel="noreferrer">
+              Download Safe Exam Browser
+              <span className="sr-only"> (opens in a new tab)</span>
+            </a>
+          </div>
+          <p className="seb-launch-hint">Return to this page and continue with Step 2.</p>
+        </section>
+      )}
 
-          <section className="seb-launch-card" aria-labelledby="seb-recording-heading">
-            <h2 id="seb-recording-heading"><span className="seb-step-number">2.</span>Record your room and equipment</h2>
-            <p>Start recording on a separate device, such as your phone. Keep it recording throughout the assessment.</p>
-            <ul className="seb-recording-checklist">
-              <li>Show a full 360° view of your room.</li>
-              <li>Film every port on your computer and monitor.</li>
-              <li>Show that you have removed earbuds and smart wearables, including smart glasses and watches.</li>
-            </ul>
-            <label className="seb-recording-confirmation">
-              <input type="checkbox" checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)} />
-              <span>I have recorded all of the checks above and my device is still recording.</span>
-            </label>
-          </section>
-        </div>
+      {!closed && (
+        <section className="seb-launch-card" aria-labelledby="seb-front-recording-heading">
+          <h2 id="seb-front-recording-heading"><span className="seb-step-number">2.</span>Record your front view</h2>
+          <p>Open Zoom or OBS Studio and begin recording a front-facing video. You may use the device on which you are taking your greCAPTCHA exam, or you may use another device. You need not capture your screen.</p>
+          <div className="seb-launch-expectations">
+            <p>Most meetings hosted on free Zoom end after 40 minutes. Your recording needs to cover setup and the assessment.</p>
+            {useLongerRecording && <p><strong>Use paid Zoom or OBS Studio for this assessment.</strong></p>}
+          </div>
+          <div className="seb-launch-actions">
+            <a className="secondary button-link" href="https://zoom.us/download" target="_blank" rel="noreferrer">
+              Download Zoom
+              <span className="sr-only"> (opens in a new tab)</span>
+            </a>
+            <a className="secondary button-link" href="https://obsproject.com/download" target="_blank" rel="noreferrer">
+              Download OBS Studio
+              <span className="sr-only"> (opens in a new tab)</span>
+            </a>
+          </div>
+          <p>In OBS Studio, select your front webcam and start a local recording.</p>
+          <p>Keep the front camera recording throughout the assessment and save the recording afterward.</p>
+        </section>
       )}
 
       {(!closed || feedbackPending) && (
@@ -146,40 +172,33 @@ export function SebLaunch({ id, authorPays, closed, score, disqualification, fee
           </h2>
           <p>{closed
             ? "Prepare a launch link, then select Launch in SEB to return to the feedback screen."
-            : "Save your work and close other applications. Prepare a launch link below, then select Launch in SEB. If your browser asks to open Safe Exam Browser, allow it."}</p>
+            : "Save your work and close all apps besides Zoom, OBS Studio, and this browser window. Prepare a launch link below, then select Launch in SEB. If your browser asks to open Safe Exam Browser, allow it."}</p>
           {!closed && (
             <div className="seb-launch-expectations">
-              <p>When you launch the exam:</p>
-              <ul>
-                <li>You will first use your recording device to film yourself beginning the assessment.</li>
-                <li>You will then have up to five minutes to set up your recording device to record yourself during the exam.</li>
-                <li>Frame your head, torso, computer, and monitor.</li>
-                <li>You must record audio as well as video.</li>
-                <li>You may not talk during the assessment.</li>
-              </ul>
+              <p>You will first have 10 minutes to film your test setup.</p>
+              <p>Have a phone or another recording device ready for the room check and side view.</p>
+              <p>Safe Exam Browser may say it can’t find Zoom or OBS Studio. If you have successfully set up Zoom or OBS Studio to record in Step 2 above, you can dismiss that message and continue.</p>
             </div>
           )}
           <div className="seb-launch-actions">
-            {launch && (closed || confirmed) && (
+            {launch && (
               <a className="primary button-link" href={launch.link}>Launch in SEB</a>
             )}
             <button
               className={launch ? "secondary" : "primary"}
               type="button"
-              disabled={working !== null || (!closed && !confirmed)}
+              disabled={working !== null}
               onClick={() => void run("launch")}
             >
               {working === "launch" ? "Preparing launch…" : launch ? "Generate new launch link" : "Prepare launch link"}
             </button>
           </div>
           <p className="seb-launch-hint">
-            {!closed && !confirmed
-              ? "Confirm the recording checklist above to enable launch."
-              : launch
-                ? "This link works once and expires after 10 minutes. Generate a new one if it expires."
-                : "You will be signed in automatically when SEB opens."}
+            {launch
+              ? "This link works once and expires after 10 minutes. Generate a new one if it expires."
+              : "You will be signed in automatically when SEB opens."}
           </p>
-          {launch && (closed || confirmed) && (
+          {launch && (
             <details className="seb-launch-fallback">
               <summary>SEB did not open, or it asks for a pairing code</summary>
               <div className="seb-launch-fallback-content">
@@ -224,7 +243,6 @@ export function SebLaunch({ id, authorPays, closed, score, disqualification, fee
 type ProctorState = { started: boolean; closed: boolean; setupEndsAt: number | null; disqualification: string | null };
 
 export function ProctoredSession({ id, intro }: { id: string; intro: AttemptIntro }) {
-  const [instructionsRead, setInstructionsRead] = useState(false);
   const [state, setState] = useState<ProctorState>();
   const [now, setNow] = useState(0);
   const [error, setError] = useState("");
@@ -248,14 +266,12 @@ export function ProctoredSession({ id, intro }: { id: string; intro: AttemptIntr
     return () => { active = false; clearInterval(checkIn); clearInterval(clock); };
   }, [id]);
 
-  async function run(action: "setup" | "continue" | "quit") {
+  async function beginAssessment() {
     if (working) return;
     setWorking(true);
     setError("");
     try {
-      const data = await requestAction(id, action);
-      if (action === "quit") window.location.assign(data.quitUrl);
-      else setState(data);
+      setState(await requestAction(id, "continue"));
     } catch (error) {
       setError((error as Error).message);
     } finally {
@@ -272,39 +288,38 @@ export function ProctoredSession({ id, intro }: { id: string; intro: AttemptIntr
     <p role="status">Loading assessment instructions…</p>
     {error && <p className="error" role="alert">{error}</p>}
   </main>;
-  const positioning = state?.setupEndsAt != null;
-  if (!instructionsRead && !positioning) {
-    return <AttemptIntroPage intro={intro} proctored onStart={() => setInstructionsRead(true)} />;
+  if (state.setupEndsAt === null) {
+    return <AttemptIntroPage intro={intro} proctored onStart={async () => {
+      setState(await requestAction(id, "setup"));
+    }} />;
   }
-  const remaining = Math.max(0, Math.min(300, Math.ceil(((state?.setupEndsAt ?? 0) - now) / 1000)));
+  const remaining = Math.max(0, Math.min(SEB_SETUP_SECONDS, Math.ceil((state.setupEndsAt - now) / 1000)));
   return <main className="app-shell seb-launch-page seb-session-page">
     <Brand />
     <header className="seb-launch-heading">
-      <h1>{positioning ? "Position your recording device" : "How to begin"}</h1>
+      <h1>Set up your recordings</h1>
     </header>
     <section className="seb-launch-card">
-      {positioning && <div className="seb-setup-timer">
-        <span>Camera setup time remaining</span>
+      <div className="seb-setup-timer">
+        <span>Setup time remaining</span>
         <strong role="timer" aria-label={`${Math.floor(remaining / 60)} minutes ${remaining % 60} seconds remaining`}>{Math.floor(remaining / 60)}:{String(remaining % 60).padStart(2, "0")}</strong>
         <span>Your assessment starts automatically when this reaches 0:00.</span>
-      </div>}
+      </div>
+      <h2>Record your room and equipment</h2>
+      <p>Start recording audio and video on a separate device, such as your phone. Keep it recording throughout the assessment.</p>
       <ul className="seb-recording-checklist">
-        {!positioning && <>
-          <li>Keep your recording running on your device.</li>
-          <li>Film your screen as you select the "Begin assessment setup" link below.</li>
-          <li>You will then have up to five minutes to set up your recording device for the assessment.</li>
-        </>}
-        <li>Show your head and torso throughout the assessment.</li>
-        <li>Include your computer and monitor in the frame. The screen contents do not need to be visible.</li>
-        <li>Keep the device steady and recording. </li>
-        <li>Do not read questions or answers aloud.</li>
+        <li>Show a full 360° view of your room.</li>
+        <li>Film every port on your computer and monitor.</li>
+        <li>Show that you have removed earbuds and smart wearables, including smart glasses and watches.</li>
       </ul>
-      <div className="seb-launch-expectations"><p>{positioning
-        ? "Select \"Begin assessment now\" when ready."
-        : "Select \"Begin assessment setup\" to start the five-minute camera setup period."}</p></div>
+      <h2>Set up your side camera</h2>
+      <p>Position your phone so the side view includes your head, torso, hands, computer, and monitor. The screen contents don’t need to be visible. Keep both hands inside the frame at all times and leave the phone recording until the assessment ends.</p>
+      <div className="seb-launch-expectations">
+        <p>Select “Begin assessment now” when the room check is complete and both cameras are recording. Do not talk during the assessment.</p>
+      </div>
       <div className="seb-launch-actions">
-        <button className="primary" type="button" disabled={!state || working || (positioning && remaining === 0)} onClick={() => void run(positioning ? "continue" : "setup")}>
-          {!state ? "Loading setup…" : working ? "Please wait…" : positioning ? remaining === 0 ? "Starting assessment…" : "Begin assessment now" : "Begin assessment setup"}
+        <button className="primary" type="button" disabled={working || remaining === 0} onClick={() => void beginAssessment()}>
+          {working ? "Please wait…" : remaining === 0 ? "Starting assessment…" : "Begin assessment now"}
         </button>
       </div>
       {error && <p className="seb-launch-notice error" role="alert">{error}</p>}

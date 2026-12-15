@@ -33,6 +33,7 @@ import {
   DEFAULT_CODE_GRADING_INSTRUCTIONS,
 } from "@/lib/default-code-template";
 import { FieldHint } from "@/components/field-hint";
+import { SebGuideHint } from "@/components/seb-guide-hint";
 import { ManuscriptField } from "@/components/manuscript-field";
 import { ProfessorOpenRouterPanel } from "@/components/professor-openrouter-panel";
 import { ToastStack, type ToastItem } from "@/components/toast-stack";
@@ -3154,11 +3155,20 @@ export function ResearchCaptcha({
                 <span className="field-label">Proctoring</span>
               </div>
             </div>
-            <label className="toggle-row">
-              <input type="checkbox" checked={requireSeb} onChange={(event) => setRequireSeb(event.target.checked)} />
-              Require Safe Exam Browser
-            </label>
-            {requireSeb && <p className="hint">Set an overall time limit. {apiKeyPayer === "creator" && materialUploader === "creator" ? "Questions are generated now, as usual. Each participant who opens the test link takes it in SEB. Your connected OpenRouter account pays for generation and grading." : `This creates an invitation for each participant to take the assessment in SEB. ${apiKeyPayer === "creator" ? "Your connected OpenRouter account pays for generation and grading; participants do not need an API key." : "Participants connect OpenRouter before launching SEB."}`}</p>}
+            <div className="toggle-row seb-guide-toggle">
+              <label>
+                <input type="checkbox" checked={requireSeb} onChange={(event) => setRequireSeb(event.target.checked)} />
+                Require Safe Exam Browser
+              </label>
+              <SebGuideHint />
+            </div>
+            {requireSeb && (apiKeyPayer !== "creator" || materialUploader !== "creator") && (
+              <p className="hint">
+                Set an overall time limit. This creates an invitation for each participant to take the assessment in SEB. {apiKeyPayer === "creator"
+                  ? "Your connected OpenRouter account pays for generation and grading; participants do not need an API key."
+                  : "Participants connect OpenRouter before launching SEB."}
+              </p>
+            )}
           </div>
 
           {mode === "custom" && (

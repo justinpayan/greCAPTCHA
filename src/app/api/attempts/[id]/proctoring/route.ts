@@ -47,9 +47,6 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
         }
         return NextResponse.json({ connected: true });
       }
-      if (attempt.status === "active" && body.checklist !== true) {
-        throw new Error("Confirm the recording checklist before launch.");
-      }
       const configUrl = new URL(process.env.SEB_CONFIG_URL ?? "", sebOrigin());
       if (!process.env.SEB_CONFIG_URL || configUrl.origin !== sebOrigin() ||
           !configUrl.pathname.endsWith(".seb") || configUrl.search || configUrl.hash ||

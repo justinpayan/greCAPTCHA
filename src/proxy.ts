@@ -20,6 +20,7 @@ const ALWAYS_OPEN = new Set([
   "/api/health",
   "/seb/start",
   "/seb/quit",
+  "/seb-guide",
 ]);
 
 function requestOrigin(request: NextRequest): string {

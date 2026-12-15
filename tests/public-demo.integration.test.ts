@@ -1348,13 +1348,11 @@ describe("public demo account-to-grade flow", () => {
       id: attemptId, questionSetId: setId, takerUserId: taker.id, questionOrderJson: "[]",
       overallTimeLimitSeconds: 300, createdAt: now,
     }).run();
-    const token = newSebSecret();
     const submissionId = randomUUID();
     db.insert(conferenceSubmissions).values({
       id: submissionId, templateId: template.id, administratorUserId: owner.id,
       takerUserId: taker.id, questionSetId: setId, attemptId, paperName: "paper.pdf",
       contributions: "", createdAt: now, updatedAt: now, requireSeb: true, apiKeyPayer: "taker",
-      launchHash: hashSecret(token), launchExpiresAt: Date.now() + 600_000,
     }).run();
     await expect(setTemplateProctoring(template.id, taker.id, false)).rejects.toThrow("Template not found");
     await expect(setTemplateProctoring(template.id, owner.id, false)).resolves.toBe(false);
@@ -1377,7 +1375,17 @@ describe("public demo account-to-grade flow", () => {
     const key = "a".repeat(64);
     vi.stubEnv("SEB_PUBLIC_ORIGIN", origin);
     vi.stubEnv("SEB_BROWSER_EXAM_KEYS", key);
+    vi.stubEnv("SEB_CONFIG_URL", "/seb-exam.seb");
     try {
+      sessionState.token = await createAccountSession(taker.id);
+      await saveConferenceCredential(submissionId, credential);
+      const launch = await proctoringAction(new Request(origin + `/api/attempts/${attemptId}/proctoring`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", origin, host: new URL(origin).host },
+        body: JSON.stringify({ action: "launch" }),
+      }), { params: Promise.resolve({ id: attemptId }) });
+      expect(launch.status).toBe(200);
+      const { code: token } = await launch.json();
       const url = origin + "/seb/start?launch=" + token;
       expect(verifySeb(new Request(url))).toBe(false);
       expect(sebVerificationError(new Request(url))).toBe("missing-proof");
@@ -1407,10 +1415,13 @@ describe("public demo account-to-grade flow", () => {
       expect(db.select().from(conferenceSubmissions).where(eq(conferenceSubmissions.id, submissionId)).get())
         .toMatchObject({ setupEndsAt: null, examStartedAt: null });
       expect(await updateProctoring(attemptId, "check-in")).toMatchObject({ started: false, setupEndsAt: null });
+      const beforeSetup = Date.now();
       const setup = await updateProctoring(attemptId, "setup");
       expect(setup.started).toBe(false);
-      expect(setup.setupEndsAt).toBeGreaterThan(Date.now() + 295_000);
+      expect(setup.setupEndsAt).toBeGreaterThanOrEqual(beforeSetup + 600_000);
+      expect(setup.setupEndsAt).toBeLessThanOrEqual(Date.now() + 600_000);
       expect(await updateProctoring(attemptId, "setup")).toMatchObject({ setupEndsAt: setup.setupEndsAt });
+      expect(await updateProctoring(attemptId, "check-in")).toMatchObject({ started: false, setupEndsAt: setup.setupEndsAt });
       expect(await updateProctoring(attemptId, "continue")).toMatchObject({ started: true, closed: false });
 
       // Normal-browser review remains available after the SEB session ends.
@@ -1482,6 +1493,29 @@ describe("public demo account-to-grade flow", () => {
       sessionState.token = "";
       expect((await getProctoringCompletion(request, context)).status).toBe(401);
       await expect(requireOpenAttempt(attemptId)).rejects.toThrow("Safe Exam Browser");
+
+      const autoStartAttemptId = randomUUID();
+      const autoStartSubmissionId = randomUUID();
+      db.insert(attempts).values({
+        id: autoStartAttemptId, questionSetId: setId, takerUserId: unrelated.id, questionOrderJson: "[]",
+        overallTimeLimitSeconds: 300, createdAt: now,
+      }).run();
+      db.insert(conferenceSubmissions).values({
+        id: autoStartSubmissionId, templateId: template.id, administratorUserId: owner.id,
+        takerUserId: unrelated.id, questionSetId: setId, attemptId: autoStartAttemptId, paperName: "paper.pdf",
+        contributions: "", createdAt: now, updatedAt: now, requireSeb: true, apiKeyPayer: "taker",
+      }).run();
+      const autoSetup = await updateProctoring(autoStartAttemptId, "setup");
+      expect(autoSetup.setupEndsAt).not.toBeNull();
+      const clock = vi.spyOn(Date, "now").mockReturnValueOnce(autoSetup.setupEndsAt! + 1000);
+      try {
+        expect(await updateProctoring(autoStartAttemptId)).toMatchObject({ started: true, closed: false });
+      } finally {
+        clock.mockRestore();
+      }
+      expect(db.select().from(conferenceSubmissions)
+        .where(eq(conferenceSubmissions.id, autoStartSubmissionId)).get())
+        .toMatchObject({ examStartedAt: autoSetup.setupEndsAt });
     } finally {
       sessionState.token = "";
       sessionState.sebToken = "";

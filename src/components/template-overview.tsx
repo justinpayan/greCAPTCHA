@@ -1,5 +1,6 @@
 "use client";
 
+import { SebGuideHint } from "@/components/seb-guide-hint";
 import { useState } from "react";
 import { Brand } from "@/components/brand";
 import { activeFixedRubric, isFreeResponseBlock, type InvitationTemplateOverview } from "@/lib/quiz";
@@ -105,11 +106,14 @@ export function TemplateOverview({
               : "Anyone with the invitation can take this test."}
           </p>
           {overview.materialContributions && <p>{overview.materialContributions}</p>}
-          <label>
-            <input type="checkbox" checked={requireSeb} disabled={saving}
-              onChange={(event) => void updateProctoring(event.target.checked)} />
-            Require Safe Exam Browser for new attempts
-          </label>
+          <div className="seb-guide-toggle">
+            <label>
+              <input type="checkbox" checked={requireSeb} disabled={saving}
+                onChange={(event) => void updateProctoring(event.target.checked)} />
+              Require Safe Exam Browser for new attempts
+            </label>
+            <SebGuideHint />
+          </div>
           {error && <p role="alert">{error}</p>}
           {overview.config.gradingInstructions?.trim() && (
             <p>

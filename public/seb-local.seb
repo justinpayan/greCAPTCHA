@@ -325,7 +325,148 @@
     <key>oskBehavior</key>
     <integer>2</integer>
     <key>permittedProcesses</key>
-    <array></array>
+    <array>
+      <dict>
+        <key>active</key>
+        <true />
+        <key>autostart</key>
+        <false />
+        <key>iconInTaskbar</key>
+        <false />
+        <key>runInBackground</key>
+        <true />
+        <key>allowUserToChooseApp</key>
+        <false />
+        <key>strongKill</key>
+        <false />
+        <key>os</key>
+        <integer>1</integer>
+        <key>title</key>
+        <string>Zoom</string>
+        <key>description</key>
+        <string />
+        <key>executable</key>
+        <string>Zoom.exe</string>
+        <key>originalName</key>
+        <string />
+        <key>windowHandlingProcess</key>
+        <string />
+        <key>path</key>
+        <string>%APPDATA%\Zoom\bin</string>
+        <key>identifier</key>
+        <string />
+        <key>arguments</key>
+        <array></array>
+        <key>signature</key>
+        <string />
+      </dict>
+      <dict>
+        <key>active</key>
+        <true />
+        <key>autostart</key>
+        <false />
+        <key>iconInTaskbar</key>
+        <false />
+        <key>runInBackground</key>
+        <true />
+        <key>allowUserToChooseApp</key>
+        <false />
+        <key>strongKill</key>
+        <false />
+        <key>os</key>
+        <integer>0</integer>
+        <key>title</key>
+        <string>Zoom</string>
+        <key>description</key>
+        <string />
+        <key>executable</key>
+        <string>zoom.us</string>
+        <key>originalName</key>
+        <string />
+        <key>windowHandlingProcess</key>
+        <string />
+        <key>path</key>
+        <string />
+        <key>identifier</key>
+        <string>us.zoom.xos</string>
+        <key>teamIdentifier</key>
+        <string>BJ4HAAB9B3</string>
+        <key>arguments</key>
+        <array></array>
+        <key>signature</key>
+        <string />
+      </dict>
+      <dict>
+        <key>active</key>
+        <true />
+        <key>autostart</key>
+        <false />
+        <key>iconInTaskbar</key>
+        <false />
+        <key>runInBackground</key>
+        <true />
+        <key>allowUserToChooseApp</key>
+        <false />
+        <key>strongKill</key>
+        <false />
+        <key>os</key>
+        <integer>1</integer>
+        <key>title</key>
+        <string>OBS Studio</string>
+        <key>description</key>
+        <string />
+        <key>executable</key>
+        <string>obs64.exe</string>
+        <key>originalName</key>
+        <string />
+        <key>windowHandlingProcess</key>
+        <string />
+        <key>path</key>
+        <string>obs-studio\bin\64bit</string>
+        <key>identifier</key>
+        <string />
+        <key>arguments</key>
+        <array></array>
+        <key>signature</key>
+        <string />
+      </dict>
+      <dict>
+        <key>active</key>
+        <true />
+        <key>autostart</key>
+        <false />
+        <key>iconInTaskbar</key>
+        <false />
+        <key>runInBackground</key>
+        <true />
+        <key>allowUserToChooseApp</key>
+        <false />
+        <key>strongKill</key>
+        <false />
+        <key>os</key>
+        <integer>0</integer>
+        <key>title</key>
+        <string>OBS Studio</string>
+        <key>description</key>
+        <string />
+        <key>executable</key>
+        <string>OBS</string>
+        <key>originalName</key>
+        <string />
+        <key>windowHandlingProcess</key>
+        <string />
+        <key>path</key>
+        <string />
+        <key>identifier</key>
+        <string>com.obsproject.obs-studio</string>
+        <key>teamIdentifier</key>
+        <string>2MMRE5MTB8</string>
+        <key>arguments</key>
+        <array></array>
+        <key>signature</key>
+        <string />
+      </dict>
+    </array>
     <key>pinEmbeddedCertificates</key>
     <false />
     <key>prohibitedProcesses</key>
@@ -684,7 +825,7 @@
       </dict>
       <dict>
         <key>active</key>
-        <true />
+        <false />
         <key>currentUser</key>
         <true />
         <key>description</key>
@@ -1102,7 +1243,7 @@
       </dict>
       <dict>
         <key>active</key>
-        <true />
+        <false />
         <key>currentUser</key>
         <true />
         <key>description</key>

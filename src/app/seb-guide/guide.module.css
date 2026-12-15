@@ -1,0 +1,101 @@
+.page {
+  max-width: 920px;
+  padding-bottom: 64px;
+  line-height: 1.6;
+}
+
+.hero {
+  margin: 26px 0 34px;
+  padding: clamp(22px, 4vw, 44px);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  background: var(--surface);
+}
+
+.hero h1 {
+  margin: 0;
+  font-size: clamp(2rem, 5.5vw, 3.5rem);
+  line-height: 1.08;
+  letter-spacing: -0.045em;
+}
+
+.hero p {
+  margin: 16px 0;
+  color: var(--muted);
+}
+
+.hero nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 22px;
+}
+
+.page a {
+  color: var(--green-dark);
+  text-decoration: underline;
+  text-underline-offset: 0.16em;
+}
+
+.page a:focus-visible {
+  outline: 2px solid var(--green);
+  outline-offset: 4px;
+}
+
+.section {
+  margin-top: 40px;
+  scroll-margin-top: 24px;
+}
+
+.section > h2 {
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+  font-size: clamp(1.5rem, 3vw, 2rem);
+}
+
+.steps {
+  list-style: decimal;
+  padding-left: 1.6rem;
+}
+
+.steps > li {
+  padding-left: 0.4rem;
+  margin: 20px 0;
+}
+
+.steps > li::marker {
+  color: var(--green-dark);
+  font-weight: 700;
+}
+
+.steps h3 {
+  margin: 0 0 4px;
+  font-size: 1.08rem;
+}
+
+.steps p {
+  margin: 0 0 8px;
+}
+
+.figure {
+  margin: 16px 0 24px;
+}
+
+.figure a {
+  display: block;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.figure img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.figure figcaption {
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 0.875rem;
+}

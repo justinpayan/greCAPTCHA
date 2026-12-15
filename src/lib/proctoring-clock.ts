@@ -1,3 +1,5 @@
+export const SEB_SETUP_SECONDS = 10 * 60;
+
 export function proctoringCutoff(
   now: number,
   deadline: number,

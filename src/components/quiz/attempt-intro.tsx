@@ -67,10 +67,12 @@ export function AttemptIntroPage({
           </li>
           <li>
             {proctored
-              ? "Submit the assessment when you are finished. The assessment clock has not started, so take as long as you need on this page. Next, you will record yourself beginning camera setup."
+              ? "Submit the assessment when you are finished."
               : "Submit the assessment when you are finished. Nothing begins until you press Start, so take as long as you need on this page."}
           </li>
         </ul>
+
+        {proctored && <p>You’ll have 10 minutes to record your room and equipment, then set up your side camera.</p>}
 
         {error && (
           <p className="error" role="alert">
@@ -79,7 +81,7 @@ export function AttemptIntroPage({
         )}
 
         <button className="primary intro-start" type="button" disabled={starting} onClick={start}>
-          {starting ? "Continuing…" : proctored ? "Continue to recording instructions" : "Start"}
+          {starting ? "Continuing…" : proctored ? "Begin assessment setup" : "Start"}
         </button>
       </section>
     </main>

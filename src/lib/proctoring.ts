@@ -4,7 +4,7 @@ import { and, eq, isNotNull } from "drizzle-orm";
 import { db } from "@/db";
 import { attempts, conferenceSubmissions, questionSets } from "@/db/schema";
 import { submitAttempt } from "@/lib/attempt-submit";
-import { proctoringCutoff } from "@/lib/proctoring-clock";
+import { proctoringCutoff, SEB_SETUP_SECONDS } from "@/lib/proctoring-clock";
 
 export async function updateProctoring(attemptId: string, action?: "setup" | "continue" | "check-in") {
   const state = db.transaction((tx) => {
@@ -13,7 +13,7 @@ export async function updateProctoring(attemptId: string, action?: "setup" | "co
     const attempt = tx.select().from(attempts).where(eq(attempts.id, attemptId)).get();
     if (!row?.requireSeb || !attempt) throw new Error("Proctored assessment unavailable.");
     const now = Date.now();
-    const setupEndsAt = row.setupEndsAt ?? (action === "setup" ? now + 300_000 : null);
+    const setupEndsAt = row.setupEndsAt ?? (action === "setup" ? now + SEB_SETUP_SECONDS * 1000 : null);
     const start = row.examStartedAt ?? (setupEndsAt !== null &&
       (action === "continue" || setupEndsAt <= now) ? Math.min(now, setupEndsAt) : null);
     if (start !== null && attempt.questionRevision === null) {
