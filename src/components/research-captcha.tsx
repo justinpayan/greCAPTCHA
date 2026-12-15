@@ -1790,6 +1790,7 @@ export function ResearchCaptcha({
     form.set("gradingInstructions", config.gradingInstructions ?? "");
     form.set("apiKeyPayer", apiKeyPayer);
     form.set("materialUploader", materialUploader);
+    form.set("requireSeb", String(config.requireSeb === true));
     if (templateId) form.set("sourceTemplateId", templateId);
   }
 
@@ -2163,7 +2164,7 @@ export function ResearchCaptcha({
           <p>
             {batchNotice.created.length} of{" "}
             {batchNotice.created.length + batchNotice.failed.length}{" "}
-            {apiKeyPayer === "creator" && materialUploader === "creator" && !requireSeb
+            {apiKeyPayer === "creator" && materialUploader === "creator"
               ? "assessments"
               : "invitations"}{" "}
             created.{" "}
@@ -2952,7 +2953,7 @@ export function ResearchCaptcha({
                 `Finish the fixed rubric of ${unfinished.name.trim() || `family ${index + 1}`} first: its problems are listed under the rubric.`,
               );
             }
-            if (apiKeyPayer === "creator" && materialUploader === "creator" && !requireSeb) {
+            if (apiKeyPayer === "creator" && materialUploader === "creator") {
               return isBatch ? generateBatch(event, config) : generateSet(event, config);
             }
             return isBatch
@@ -2979,7 +2980,7 @@ export function ResearchCaptcha({
                         ? apiKeyPayer === "taker"
                           ? "Each test is named with this, followed by its manuscript's file name. Test takers don't see it."
                           : "Each test is named with this, followed by its manuscript's file name. Test takers don't see it. Leave blank to name each test after its PDF."
-                        : apiKeyPayer === "taker" || materialUploader === "taker" || requireSeb
+                        : apiKeyPayer === "taker" || materialUploader === "taker"
                           ? "Identifies this test on your dashboard. Test takers don't see it."
                           : "Identifies this test on your dashboard. Test takers don't see it. Leave blank to use the PDF filename; you can rename it later."
                     }
@@ -3107,7 +3108,7 @@ export function ResearchCaptcha({
               <input type="checkbox" checked={requireSeb} onChange={(event) => setRequireSeb(event.target.checked)} />
               Require Safe Exam Browser
             </label>
-            {requireSeb && <p className="hint">Set an overall time limit. This creates an invitation for each participant to take the assessment in SEB. {apiKeyPayer === "creator" ? "Your connected OpenRouter account pays for generation and grading; participants do not need an API key." : "Participants connect OpenRouter before launching SEB."}</p>}
+            {requireSeb && <p className="hint">Set an overall time limit. {apiKeyPayer === "creator" && materialUploader === "creator" ? "Questions are generated now, as usual. Each participant who opens the test link takes it in SEB. Your connected OpenRouter account pays for generation and grading." : `This creates an invitation for each participant to take the assessment in SEB. ${apiKeyPayer === "creator" ? "Your connected OpenRouter account pays for generation and grading; participants do not need an API key." : "Participants connect OpenRouter before launching SEB."}`}</p>}
           </div>
 
           {mode === "custom" && (
@@ -3528,7 +3529,7 @@ export function ResearchCaptcha({
 
           <div className="submit-row">
             {apiKeyPayer === "creator" &&
-              materialUploader === "creator" && !requireSeb &&
+              materialUploader === "creator" &&
               failedGenerationJobId && (
               <button
                 className="secondary"
@@ -3546,17 +3547,17 @@ export function ResearchCaptcha({
                 working ||
                 !selectedModel ||
                 blocks.length === 0 ||
-                ((apiKeyPayer === "taker" || materialUploader === "taker" || requireSeb) &&
+                ((apiKeyPayer === "taker" || materialUploader === "taker") &&
                   !setName.trim())
               }
             >
               {working
                 ? isBatch
                   ? generationStatus || "Preparing uploads…"
-                  : apiKeyPayer === "taker" || materialUploader === "taker" || requireSeb
+                  : apiKeyPayer === "taker" || materialUploader === "taker"
                     ? "Publishing invitation…"
                     : generationStatus || "Preparing upload…"
-                : apiKeyPayer === "taker" || materialUploader === "taker" || requireSeb
+                : apiKeyPayer === "taker" || materialUploader === "taker"
                   ? isBatch
                     ? "Create invitations"
                     : "Create and copy invitation"

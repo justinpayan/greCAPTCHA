@@ -209,6 +209,11 @@ export const questionSets = sqliteTable(
     configJson: text("config_json").notNull(),
     questionsJson: text("questions_json").notNull(),
     questionRevision: integer("question_revision").notNull().default(0),
+    /**
+     * Every taker reaching the set through its share link is proctored in Safe Exam Browser:
+     * their attempt gets a conference submission row, which carries the SEB session.
+     */
+    requireSeb: integer("require_seb", { mode: "boolean" }).notNull().default(false),
     /** Unguessable capability used by the reusable, login-required assessment URL. */
     shareToken: text("share_token"),
     /** Normalized usernames that may take this set. Null or empty means anyone. */
@@ -285,8 +290,8 @@ export const conferenceSubmissions = sqliteTable(
   "conference_submissions",
   {
     id: text("id").primaryKey(),
+    // Null for a proctored take of a pre-generated question set, which has no invitation.
     templateId: text("template_id")
-      .notNull()
       .references(() => studyTemplates.id, { onDelete: "restrict" }),
     // Stored under its original column name; renaming the column would need a migration.
     administratorUserId: text("assessor_user_id")

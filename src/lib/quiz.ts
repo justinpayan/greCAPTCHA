@@ -353,6 +353,8 @@ export type QuestionSetOverview = {
   /** Absent means a PDF. */
   materialKind?: MaterialKind;
   overallTimeLimitSeconds: number | null;
+  /** Share-link takers sit the test in Safe Exam Browser. */
+  requireSeb?: boolean;
   attemptCount: number;
   createdAt: string;
   takerAllowlist: string[] | null;

@@ -299,6 +299,12 @@ export function SetOverview({
       </header>
 
       <section className="card participant-link">
+        {overview.requireSeb && (
+          <p className="hint">
+            Requires Safe Exam Browser. Each participant who opens the test link takes it in
+            SEB, timed by the overall limit.
+          </p>
+        )}
         <div className="form-grid">
           <div className="field">
             <label htmlFor="setLimit">
@@ -313,7 +319,8 @@ export function SetOverview({
               max={360}
               step={1}
               value={limitMinutes}
-              placeholder="No limit"
+              placeholder={overview.requireSeb ? "Required" : "No limit"}
+              required={overview.requireSeb}
               onChange={(event) => setLimitMinutes(event.target.value)}
               onKeyDown={(event) => {
                 if (event.key === "Enter" && changed) void save();

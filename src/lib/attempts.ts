@@ -11,6 +11,7 @@ import {
   attemptFeedback,
   attemptQuestionFeedback,
   attempts,
+  conferenceSubmissions,
   questionSetRevisions,
   questionSets,
   users,
@@ -181,11 +182,30 @@ async function createTakerAttemptIfNeeded(
     throw new AssessmentNotAllowedError(taker.username);
   }
 
-  return createAttempt({
-    questionSetId: set.id,
-    ownerUserId: set.ownerUserId,
-    taker,
-  });
+  const input = { questionSetId: set.id, ownerUserId: set.ownerUserId, taker };
+  if (!set.requireSeb) return createAttempt(input);
+  // A proctored set gives each taker the same SEB record an invitation would: the launch,
+  // session, setup timer and check-ins all live on the conference submission row. There is
+  // no invitation behind it, so it has no template; the set is already generated.
+  return db.transaction(() => {
+    const created = insertAttempt(input);
+    const now = new Date().toISOString();
+    db.insert(conferenceSubmissions).values({
+      id: randomUUID(),
+      templateId: null,
+      administratorUserId: set.ownerUserId,
+      takerUserId: taker.id,
+      questionSetId: set.id,
+      attemptId: created.attemptId,
+      paperName: set.paperName,
+      contributions: set.contributions,
+      requireSeb: true,
+      apiKeyPayer: set.apiKeyPayer,
+      createdAt: now,
+      updatedAt: now,
+    }).run();
+    return created;
+  }, { behavior: "immediate" });
 }
 
 export async function requireAttemptOwner(attemptId: string, ownerUserId: string) {
