@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import Link from "next/link";
 import { AttemptImport, AttemptJsonExport, AttemptPdfExport } from "@/components/attempt-transfer";
 import { CodebaseField } from "@/components/codebase-field";
+import { DropdownMenu } from "@/components/dropdown-menu";
 import { ManuscriptField } from "@/components/manuscript-field";
 import { readBatchManuscripts, setBatchMaterial, type BatchManuscript } from "@/lib/batch-manuscripts";
 import { downloadAttachment } from "@/lib/download-attachment";
@@ -181,29 +182,42 @@ export function TestFolder({
   const hasGraded = test.attempts.some(({ status }) => status === "graded");
 
   return (
-    <article className="created-test">
+    <article className="created-test test-folder">
       <div className="catalog-row created-test-parent">
         <input className="test-select" type="checkbox" aria-label={`Select ${test.name}`}
           checked={selected} onChange={onSelect} />
         <div className="catalog-main">
-          <strong>{test.name}</strong>
+          <strong>{test.name}<span className="folder-tag">Folder</span></strong>
           <span className="catalog-meta">{children.length} {materialLabel} · {test.attempts.length} attempts</span>
         </div>
         <div className="catalog-actions">
           <button className="secondary" type="button" aria-expanded={expanded} onClick={onExpand}>
             {expanded ? "Close folder" : "Open folder"}
           </button>
-          <button className="secondary" type="button" disabled={!children.length || busy} onClick={() => void perform(
-            () => downloadQuestionPdfs({ format: "zip", ids: children.map(({ id }) => id) }),
-          )}>Download question PDFs</button>
-          <button className="secondary" type="button" disabled={!hasGraded || busy}
-            onClick={() => void perform(async () => {
-              const response = await fetch(`${url}/grade-reports`);
-              if (!response.ok) throw errorFromPayload(await response.json(), "Unable to download the grade report PDFs.");
-              await downloadAttachment(response, "The grade report download did not include a filename.");
-            })}>
-            Download grade report PDFs
-          </button>
+          <DropdownMenu
+            label="Download"
+            disabled={busy || (!children.length && !hasGraded)}
+            items={[
+              {
+                label: "Question PDFs",
+                disabled: !children.length,
+                title: "Every test in the folder, as a ZIP of question PDFs.",
+                onSelect: () => void perform(
+                  () => downloadQuestionPdfs({ format: "zip", ids: children.map(({ id }) => id) }),
+                ),
+              },
+              {
+                label: "Grade report PDFs",
+                disabled: !hasGraded,
+                title: hasGraded ? "Every graded attempt, as a ZIP of report PDFs." : "No attempt is graded yet.",
+                onSelect: () => void perform(async () => {
+                  const response = await fetch(`${url}/grade-reports`);
+                  if (!response.ok) throw errorFromPayload(await response.json(), "Unable to download the grade report PDFs.");
+                  await downloadAttachment(response, "The grade report download did not include a filename.");
+                }),
+              },
+            ]}
+          />
           <button className="secondary danger" type="button" disabled={busy} onClick={() => {
             if (!window.confirm(`Delete “${test.name}” and all its tests, attempts, and pending uploads?`)) return;
             void perform(async () => { await folderRequest(url, { method: "DELETE" }); await onRefresh(); });
@@ -214,24 +228,29 @@ export function TestFolder({
       {error && <p className="error" role="alert" style={{ whiteSpace: "pre-line" }}>{error}</p>}
       {expanded && (
         <div className="created-test-panel">
-          <div className="form-grid">
-            <form className="field" onSubmit={(event) => void upload(event, false)}>
-              <fieldset disabled={busy}>
-                {code
-                  ? <CodebaseField key={materialInputVersion} id={`${test.id}-codebases`} batch />
-                  : <ManuscriptField key={materialInputVersion} id={`${test.id}-reports`} label="Report PDF" batch />}
-                <button className="secondary" type="submit">Add {materialLabel}</button>
-              </fieldset>
-            </form>
-            <form className="field" onSubmit={(event) => void upload(event, true)}>
-              <label className="field">
-                <span>Completed scans</span>
-                <input className="control file-control" name="scans" type="file"
-                  accept="application/pdf,.pdf" multiple required disabled={busy} />
-              </label>
-              <button className="secondary" type="submit" disabled={busy}>Import scans</button>
-            </form>
-          </div>
+          <section className="folder-uploads" aria-label="Add to this folder">
+            <h3 className="folder-section-heading">Add to this folder</h3>
+            <div className="form-grid">
+              <form className="folder-upload-form" onSubmit={(event) => void upload(event, false)}>
+                <fieldset disabled={busy}>
+                  {code
+                    ? <CodebaseField key={materialInputVersion} id={`${test.id}-codebases`} batch />
+                    : <ManuscriptField key={materialInputVersion} id={`${test.id}-reports`} label="Report PDF" batch inline />}
+                  <button className="secondary" type="submit">Add {materialLabel}</button>
+                </fieldset>
+              </form>
+              <form className="folder-upload-form" onSubmit={(event) => void upload(event, true)}>
+                <fieldset disabled={busy}>
+                  <div className="field full">
+                    <label htmlFor={`${test.id}-scans`}>Completed scans</label>
+                    <input className="control file-control" id={`${test.id}-scans`} name="scans" type="file"
+                      accept="application/pdf,.pdf" multiple required />
+                  </div>
+                  <button className="secondary" type="submit">Import scans</button>
+                </fieldset>
+              </form>
+            </div>
+          </section>
           {activity && (
             <div className="catalog-actions">
               {activity.hasRubrics && (
@@ -320,10 +339,13 @@ export function TestFolder({
             <AttemptImport key={answerReview.jobId} overview={answerReview.overview}
               initialJobId={answerReview.jobId} onImported={afterReview} />
           )}
+          {children.length > 0 && <h3 className="folder-section-heading folder-items-heading">Tests in this folder</h3>}
           {children.map((child) => (
-            <details key={child.id} className="created-test">
-              <summary>{child.name} · {attemptGroups.get(child.id)?.length ?? 0} attempts</summary>
-              <div className="catalog-actions">
+            <details key={child.id} className="created-test folder-item">
+              <summary>
+                <span className="folder-item-title">{child.name} · {attemptGroups.get(child.id)?.length ?? 0} attempts</span>
+                {/* In the title row, but a click on a button must not also open or close the item. */}
+                <div className="catalog-actions" onClick={(event) => event.preventDefault()}>
                 <button className="secondary" type="button" onClick={() => onOpenSet(child.id)}>Overview</button>
                 <button className="secondary" type="button" disabled={busy} onClick={() => void perform(async () => {
                   const link = await onShareReport(child.id);
@@ -333,30 +355,44 @@ export function TestFolder({
                 <button className="secondary danger" type="button" disabled={busy} onClick={() => onDeleteChild({
                   ...test, id: child.id, name: child.name, children: undefined, attempts: attemptGroups.get(child.id) ?? [],
                 })}>Delete test</button>
-              </div>
-              {(attemptGroups.get(child.id) ?? []).map((attempt) => (
-                <div className="catalog-row" key={attempt.id}>
-                  <div className="catalog-main">
-                    <strong>{attempt.takerUsername || (attempt.imported ? "Imported attempt" : "Creator attempt")}</strong>
-                    <span className="catalog-meta">
-                      {attempt.status === "graded" ? `Graded · ${attempt.score ?? "—"}%`
-                        : attempt.status === "submitted" ? "Awaiting evaluation" : "In progress"}
-                    </span>
-                  </div>
-                  <div className="catalog-actions">
-                    <button className="secondary" type="button" onClick={() => onOpenAttempt(attempt.id)}>
-                      {attempt.status === "graded" ? "View report" : "Open attempt"}
-                    </button>
-                    <AttemptJsonExport attemptId={attempt.id} />
-                    <AttemptPdfExport attemptId={attempt.id} graded={attempt.status === "graded"} />
-                    {!attempt.imported && (
-                      <button className="secondary" type="button" disabled={resettingId === attempt.id}
-                        onClick={() => onResetAttempt(attempt)}>{resettingId === attempt.id ? "Resetting…" : "Reset"}</button>
-                    )}
-                    <button type="button" className="secondary danger" onClick={() => onDeleteAttempt(attempt)}>Delete attempt</button>
-                  </div>
                 </div>
-              ))}
+              </summary>
+              {(attemptGroups.get(child.id) ?? []).length > 0 ? (
+                <table className="attempt-sheet">
+                  <thead>
+                    <tr>
+                      <th scope="col">Taker</th>
+                      <th scope="col">Status</th>
+                      <th scope="col">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(attemptGroups.get(child.id) ?? []).map((attempt) => (
+                      <tr key={attempt.id}>
+                        <td>{attempt.takerUsername || (attempt.imported ? "Imported attempt" : "Creator attempt")}</td>
+                        <td>
+                          {attempt.status === "graded" ? `Graded · ${attempt.score ?? "—"}%`
+                            : attempt.status === "submitted" ? "Awaiting evaluation" : "In progress"}
+                        </td>
+                        <td className="attempt-sheet-actions">
+                          <button className="link-action" type="button" onClick={() => onOpenAttempt(attempt.id)}>
+                            {attempt.status === "graded" ? "View report" : "Open attempt"}
+                          </button>
+                          <AttemptJsonExport attemptId={attempt.id} className="link-action" />
+                          <AttemptPdfExport attemptId={attempt.id} graded={attempt.status === "graded"} className="link-action" />
+                          {!attempt.imported && (
+                            <button className="link-action" type="button" disabled={resettingId === attempt.id}
+                              onClick={() => onResetAttempt(attempt)}>{resettingId === attempt.id ? "Resetting…" : "Reset"}</button>
+                          )}
+                          <button type="button" className="link-action danger" onClick={() => onDeleteAttempt(attempt)}>Delete</button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              ) : (
+                <p className="hint attempt-sheet-empty">No attempts yet.</p>
+              )}
             </details>
           ))}
         </div>
