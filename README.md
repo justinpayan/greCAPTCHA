@@ -112,7 +112,7 @@ With **Creator pays** and **Creator uploads** selected, choose **Batch** and
 add report PDFs, codebase ZIPs, or repository links. Open the resulting folder
 under **Tests I've Created** to add late submissions. Use **Download question
 PDFs** for a ZIP of ready question sets and **Download grade report PDFs** for a
-ZIP of graded attempts. The default account quota is 1,000 saved tests, with one
+ZIP of graded attempts. The default account quota is 10,000 saved tests, with one
 slot per report or codebase.
 
 Upload completed scans from the folder as they arrive. The app reads the printed

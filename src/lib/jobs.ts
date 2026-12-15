@@ -163,8 +163,9 @@ export async function enqueueGenerationJob(
 
 /** Call under the writer lock so queued tests reserve their own saved-set slots. */
 function assertGenerationCapacity(ownerUserId: string) {
-  const configured = Number(process.env.MAX_SETS_PER_ACCOUNT ?? "1000");
-  const limit = Number.isSafeInteger(configured) && configured > 0 ? configured : 1000;
+  const defaultLimit = 10_000;
+  const configured = Number(process.env.MAX_SETS_PER_ACCOUNT ?? defaultLimit);
+  const limit = Number.isSafeInteger(configured) && configured > 0 ? configured : defaultLimit;
   const saved = db.select({ total: count() }).from(questionSets)
     .where(eq(questionSets.ownerUserId, ownerUserId)).get()?.total ?? 0;
   const reserved = db.select({ total: count() }).from(jobs).where(and(

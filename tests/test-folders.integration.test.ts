@@ -301,7 +301,7 @@ it("runs a class folder through late reports, repeated scan imports and both rub
   expect(db.select().from(folderQuestionRubrics).all()).toEqual([]);
 });
 
-it("reserves the 1,000th saved-test slot for only one concurrent report", async () => {
+it("reserves the 10,000th saved-test slot for only one concurrent report", async () => {
   const owner = await registerAccount({ username: "folder-quota", password: "fixture password" });
   await saveOpenRouterCredential(owner.id, "sk-fixture-folder-quota");
   const folderId = randomUUID();
@@ -313,7 +313,7 @@ it("reserves the 1,000th saved-test slot for only one concurrent report", async 
   } as const;
   db.transaction((tx) => {
     tx.insert(testFolders).values({ id: folderId, ownerUserId: owner.id, name: "Quota", setupJson: JSON.stringify(setup), createdAt }).run();
-    for (let index = 0; index < 999; index++) {
+    for (let index = 0; index < 9_999; index++) {
       tx.insert(questionSets).values({
         id: randomUUID(), ownerUserId: owner.id, contributions: "", paperName: "other.pdf",
         modelId: model, pdfEngine: "native", configJson: "[]", questionsJson: "[]", createdAt,
@@ -328,7 +328,7 @@ it("reserves the 1,000th saved-test slot for only one concurrent report", async 
     const completed = outcomes.filter((outcome) => outcome.status === "fulfilled");
     expect(completed).toHaveLength(1);
     const refused = outcomes.find((outcome) => outcome.status === "rejected");
-    expect(refused?.reason).toMatchObject({ message: expect.stringContaining("1000 saved sets") });
+    expect(refused?.reason).toMatchObject({ message: expect.stringContaining("10000 saved sets") });
     await expect.poll(async () => (await getOwnedJob(completed[0].value.jobId, owner.id)).status).toBe("completed");
   } finally {
     vi.unstubAllEnvs();
