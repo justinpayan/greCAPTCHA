@@ -2068,7 +2068,7 @@
     <key>proxySettingsPolicy</key>
     <integer>0</integer>
     <key>quitURL</key>
-    <string />
+    <string>https://www.grecaptcha.com/seb/quit</string>
     <key>quitURLConfirm</key>
     <true />
     <key>quitURLRestart</key>
@@ -2118,9 +2118,9 @@
     <key>startResource</key>
     <string />
     <key>startURL</key>
-    <string>https://grecaptcha.com/</string>
+    <string>https://www.grecaptcha.com/seb/start</string>
     <key>startURLAppendQueryParameter</key>
-    <false />
+    <true />
     <key>systemAlwaysOn</key>
     <true />
     <key>taskBarHeight</key>
