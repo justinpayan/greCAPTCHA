@@ -316,7 +316,8 @@ h2 {
 }
 
 .field-hint:hover .field-hint-bubble,
-.field-hint:focus-visible .field-hint-bubble {
+.field-hint:focus-visible .field-hint-bubble,
+.field-hint > button:focus-visible + .field-hint-bubble {
   opacity: 1;
   visibility: visible;
 }

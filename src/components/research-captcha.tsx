@@ -3300,14 +3300,20 @@ export function ResearchCaptcha({
                     <span className="type-dot" aria-hidden="true" />
                     Add free-response
                   </button>
-                  <button
-                    className="secondary type-fixed_free_response"
-                    type="button"
-                    onClick={() => setBlocks((current) => [...current, newBlock("fixed_free_response")])}
-                  >
-                    <span className="type-dot" aria-hidden="true" />
-                    Add fixed free-response
-                  </button>
+                  <span className="field-hint">
+                    <button
+                      className="secondary type-fixed_free_response"
+                      type="button"
+                      aria-describedby="add-fixed-free-response-help"
+                      onClick={() => setBlocks((current) => [...current, newBlock("fixed_free_response")])}
+                    >
+                      <span className="type-dot" aria-hidden="true" />
+                      Add fixed free-response
+                    </button>
+                    <span id="add-fixed-free-response-help" className="field-hint-bubble" role="tooltip">
+                      Adds a question type that uses your specified question text rather than AI-generated question text.
+                    </span>
+                  </span>
                   <button
                     className="secondary danger"
                     type="button"
