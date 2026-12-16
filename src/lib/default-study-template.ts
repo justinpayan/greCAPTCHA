@@ -5,18 +5,6 @@ import {
   type StudyTemplateConfig,
 } from "@/lib/quiz";
 
-const PROCESS_MATCHING_PROMPT = `Generate process-matching fill-in-the-blank questions. Each item presents a specific chain of reasoning from this manuscript with numbered blanks that the participant must complete. Test whether the participant understands how the parts of the work connect, such as what question motivated a method, what that method established, and how the resulting evidence supports a conclusion.
-
-Build each item around one coherent chain of three to five connected steps, with two or three substantive steps replaced by blanks. Leave enough context to identify the intended chain and constrain each missing step. Use short connected sentences that make the relationships clear, such as “To determine [given objective], the authors [blank 1]. This comparison showed [blank 2], supporting [given interpretation].” Adapt the structure to the actual reasoning in the paper; do not force every item into the same template.
-
-When generation is restricted to particular sections or contributions, keep the entire assessed chain within that scope. Do not require a research question, result, or conclusion found only elsewhere in the manuscript. Choose a local chain instead, such as a methodological requirement leading to a procedure and its output, an assumption leading through an argument to a claim, or a comparison leading to a finding and its interpretation. If the permitted material does not support a coherent chain, discard the candidate rather than inventing connections or expanding the scope.
-
-Every step and connection must be supported by the manuscript. Reconstruct the argument as reported, without inventing the authors’ private motivations or the historical order in which they conducted the research. Preserve the strength of the evidence: an association must not become a causal claim, and a qualified finding must not become an unconditional conclusion.
-
-Blank out meaningful content, such as the comparison performed, the pattern observed, or the inference drawn. Do not remove isolated words, exact numerical values, or names whose recovery tests recall without testing the chain. Each blank should require a short phrase or short sentence. Identify its expected role—method, finding, interpretation, or another appropriate role—without revealing its content.
-
-Paraphrase and combine the relevant material rather than deleting words from a copied passage. Never name a section, table, figure, or page in the question text. Discard any candidate answerable from the title and abstract alone, from generic field knowledge, or from grammatical cues in the surrounding text.`;
-
 const UNSTATED_RATIONALE_PROMPT = `Generate unstated-rationale items. Each item asks the participant to justify a methodological or design choice whose reason is not stated in the manuscript.
 
 Locate a choice the paper makes but does not explain, such as a test or estimator selected over an obvious alternative, a threshold or cut-off, an excluded condition, an ordering of stages, a control that is present or conspicuously absent, etc. Ask why that choice is appropriate here. Alternatively, where it sharpens the item, ask why it would not be appropriate for a specific other part of the paper. Ensure that only one question is asked. Do not ask questions with multiple connected or unrelated parts.
@@ -179,16 +167,6 @@ export const DEFAULT_GRADING_INSTRUCTIONS = `- **Content only:** no points for f
 
 export function createDefaultStudyBlocks(): QuestionBlockConfig[] {
   return [
-    {
-      id: "default-process-matching",
-      type: "fill_blank",
-      name: "Process matching",
-      count: 2,
-      candidatePoolSize: 6,
-      distractorsPerBlank: 2,
-      warmup: false,
-      prompt: PROCESS_MATCHING_PROMPT,
-    },
     {
       id: "default-unstated-rationale",
       type: "free_response",

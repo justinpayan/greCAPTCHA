@@ -10,23 +10,12 @@ describe("default study template", () => {
     expect(createDefaultStudyTemplate("test/model").overallTimeLimitSeconds).toBe(30 * 60);
   });
 
-  it("includes two process-matching fill-in-the-blank questions with two distractors per blank", () => {
+  it("includes two questions from each of the three free-response families", () => {
     const blocks = createDefaultStudyTemplate("test/model").blocks;
-    const processMatching = blocks.find((block) => block.id === "default-process-matching");
-    expect(processMatching).toMatchObject({
-      type: "fill_blank",
-      name: "Process matching",
-      count: 2,
-      candidatePoolSize: 6,
-      distractorsPerBlank: 2,
-      warmup: false,
-    });
-    expect(processMatching?.prompt).toMatch(/^Generate process-matching fill-in-the-blank questions\./);
-    expect(blocks.map((block) => block.type)).toEqual([
-      "fill_blank",
-      "free_response",
-      "free_response",
-      "free_response",
+    expect(blocks.map(({ id, type, count }) => ({ id, type, count }))).toEqual([
+      { id: "default-unstated-rationale", type: "free_response", count: 2 },
+      { id: "default-background-concept", type: "free_response", count: 2 },
+      { id: "default-counterfactual", type: "free_response", count: 2 },
     ]);
   });
 
