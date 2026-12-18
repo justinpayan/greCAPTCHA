@@ -50,12 +50,12 @@ export default function SebGuide() {
             <p>Select <strong>Generate question set</strong>.</p>
           </li>
           <li>
-            <h3>Share the participant link</h3>
-            <p>Open <strong>Tests You’ve Created</strong> and copy the test or invitation link. Send that link to participants with this guide and any instructions for delivering their saved recordings.</p>
+            <h3>Share the assessment and Zoom links</h3>
+            <p>Open <strong>Tests You’ve Created</strong> and copy the test or invitation link. Schedule a meeting from your paid Zoom account with cloud recording enabled. Send the participant both links and this guide. Ask them to join the same meeting on their exam laptop and phone using the Zoom app.</p>
           </li>
           <li>
             <h3>Review submissions</h3>
-            <p>Return to <strong>Tests You’ve Created</strong>, expand the test, and open an attempt or its grading report. Check any attempts flagged for review.</p>
+            <p>Return to <strong>Tests You’ve Created</strong>, expand the test, and open an attempt or its grading report.</p>
           </li>
         </ol>
       </section>
@@ -68,27 +68,30 @@ export default function SebGuide() {
             <p>Sign in or create an account and verify your email. If the invitation asks you for source material or an OpenRouter connection, provide it and select <strong>Generate my assessment</strong>. Wait for the questions to generate.</p>
           </li>
           <li>
-            <h3>Install SEB and start recording your front view</h3>
-            <p>On <strong>Get ready for your assessment</strong>, install the appropriate <a href="https://safeexambrowser.org/download_en.html">Safe Exam Browser</a> version. Start a front-facing video using <a href="https://zoom.us/download">Zoom</a> or <a href="https://obsproject.com/download">OBS Studio</a> on the exam computer or a compatible separate device. Screen capture is optional. Have a separate phone or camera ready for the side view.</p>
-            <Screenshot file="launch" alt="Get ready for your assessment page with installation, front-facing recording, and SEB launch instructions" caption="Start your front-facing recording before you open Safe Exam Browser." height={1452} />
+            <h3>Install SEB and join your administrator’s Zoom meeting</h3>
+            <p>On <strong>Get ready for your assessment</strong>, install the latest version of <a href="https://safeexambrowser.org/download_en.html">Safe Exam Browser</a> for Windows or macOS. Your test administrator will send you a Zoom meeting link. The meeting is set to record to the cloud.</p>
+            <p>Open the same link in the <a href="https://zoom.us/download">Zoom app</a> on your exam laptop and phone. Mute audio on one device and leave it enabled on the other. Either device can provide the audio.</p>
+            <p>Turn on both cameras. Use the laptop webcam for your front view and keep your phone ready for the room check and side view. You need not share your screen. Before launching SEB, confirm that both camera feeds are visible and the cloud recording has started.</p>
+            <Screenshot file="launch" alt="Get ready for your assessment page showing how to install SEB, join Zoom on both devices, and launch SEB" caption="Join Zoom from both devices before you open Safe Exam Browser." height={1465} />
           </li>
           <li>
             <h3>Launch in SEB</h3>
-            <p>Select <strong>Prepare launch link</strong>, then <strong>Launch in SEB</strong>. If SEB cannot find Zoom or OBS Studio and your front-facing recording is already set up, dismiss that message and continue.</p>
+            <p>Keep Zoom open on both devices. On your laptop, save your work and close other apps besides Zoom and your browser. Select <strong>Prepare launch link</strong>, then <strong>Launch in SEB</strong>. If your browser asks to open Safe Exam Browser, allow it.</p>
             <p>If automatic launch fails, expand <strong>SEB did not open, or it asks for a pairing code</strong>. Download and open the settings file, then enter the one-time pairing code when prompted. The launch link and code expire after 10 minutes. If SEB verification fails, share the diagnostic code on the screen with the organizer.</p>
           </li>
           <li>
             <h3>Record the room and set up your side camera</h3>
-            <p>Select <strong>Begin assessment setup</strong> to start the 10-minute countdown. On your separate device, record audio and video while showing a full 360° view of the room, every port on the computer and monitor, and that you’ve removed earbuds and smart wearables, including smart glasses and watches. Then position that camera from the side so it shows your head, torso, both hands, computer, and monitor. Keep both hands in frame and both cameras recording throughout the exam.</p>
-            <Screenshot file="setup" alt="The running setup countdown above the room and equipment checklist and side-camera instructions" caption="The setup screen keeps the checklist visible while the countdown runs." height={1037} />
+            <p>Select <strong>Begin assessment setup</strong> to start the 10-minute countdown. Use your phone’s camera in the Zoom meeting to show a full 360° view of the room, every port on your computer and monitor, and that you’ve removed earbuds and smart wearables, including smart glasses and watches. Then position the phone so it shows your head, torso, both hands, computer, and monitor from the side. Keep both hands in frame and both Zoom cameras on throughout the exam.</p>
+            <Screenshot file="setup" alt="The running setup countdown above the room and equipment checklist and side-camera instructions" caption="The setup screen keeps the checklist visible while the countdown runs." height={1016} />
           </li>
           <li>
             <h3>Start, answer, and submit</h3>
-            <p>When both cameras are recording and your setup is complete, select <strong>Begin assessment now</strong>. Otherwise the exam starts when setup reaches 0:00. Your answers save as you work. Submit when finished. If exam time expires, the app submits the saved answers automatically.</p>
+            <p>When both cameras are on in the recorded Zoom meeting and your setup is complete, select <strong>Begin assessment now</strong>. Otherwise the exam starts when setup reaches 0:00. Your answers save as you work. Submit when finished. If exam time expires, the app submits the saved answers automatically.</p>
           </li>
           <li>
             <h3>Finish grading and feedback</h3>
-            <p>Keep SEB open while your assessment is graded. Review your results and submit feedback before exiting SEB. Then stop and save your recordings and follow the organizer’s instructions for delivering them.</p>
+            <p>Keep SEB open while your assessment is graded. Review your results and submit feedback before exiting SEB. Once SEB has closed, you must exit the Zoom meeting on both devices.</p>
+            <p>You are finished with the assessment. The test administrator will view your report on greCAPTCHA.com, and can see the recorded Zoom meeting in the cloud.</p>
             <Screenshot file="submitted" alt="Assessment submitted screen showing that grading is in progress and asking the participant to keep SEB open" caption="The submission screen tells you when to wait for grading and complete feedback." height={475} />
           </li>
         </ol>

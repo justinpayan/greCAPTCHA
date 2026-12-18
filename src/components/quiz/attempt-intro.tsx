@@ -70,9 +70,8 @@ export function AttemptIntroPage({
               ? "Submit the assessment when you are finished."
               : "Submit the assessment when you are finished. Nothing begins until you press Start, so take as long as you need on this page."}
           </li>
+          {proctored && <li>You’ll have 10 minutes to record your room and equipment, then set up your side camera.</li>}
         </ul>
-
-        {proctored && <p>You’ll have 10 minutes to record your room and equipment, then set up your side camera.</p>}
 
         {error && (
           <p className="error" role="alert">

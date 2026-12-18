@@ -22,8 +22,6 @@ async function requestAction(id: string, action: string, fields = {}) {
   return payload;
 }
 
-const FREE_ZOOM_MEETING_SECONDS = 40 * 60;
-
 function formatAssessmentLimit(seconds: number | null) {
   if (seconds === null) return "No time limit";
   const minutes = Math.floor(seconds / 60);
@@ -49,8 +47,6 @@ export function SebLaunch({ id, authorPays, closed, score, disqualification, fee
   const [key, setKey] = useState("");
   const [keySource, setKeySource] = useState<KeySource>("paste");
   const [working, setWorking] = useState<"launch" | "connect" | null>(null);
-  const useLongerRecording = overallTimeLimitSeconds === null ||
-    overallTimeLimitSeconds + SEB_SETUP_SECONDS > FREE_ZOOM_MEETING_SECONDS;
   useEffect(() => {
     if (!launch) return;
     let active = true;
@@ -62,7 +58,7 @@ export function SebLaunch({ id, authorPays, closed, score, disqualification, fee
         const response = await fetch(`/api/attempts/${id}/proctoring`, { cache: "no-store" });
         if (!response.ok) return;
         const status = await response.json();
-        if (active && status.finished) window.location.replace("/?tab=taken");
+        if (active && status.finished) window.location.replace(`/attempt/${encodeURIComponent(id)}?seb=finished`);
       } catch { /* Retry when the browser resumes or the connection returns. */ }
       finally { checking = false; }
     }
@@ -142,25 +138,18 @@ export function SebLaunch({ id, authorPays, closed, score, disqualification, fee
       )}
 
       {!closed && (
-        <section className="seb-launch-card" aria-labelledby="seb-front-recording-heading">
-          <h2 id="seb-front-recording-heading"><span className="seb-step-number">2.</span>Record your front view</h2>
-          <p>Open Zoom or OBS Studio and begin recording a front-facing video. You may use the device on which you are taking your greCAPTCHA exam, or you may use another device. You need not capture your screen.</p>
-          <div className="seb-launch-expectations">
-            <p>Most meetings hosted on free Zoom end after 40 minutes. Your recording needs to cover setup and the assessment.</p>
-            {useLongerRecording && <p><strong>Use paid Zoom or OBS Studio for this assessment.</strong></p>}
-          </div>
+        <section className="seb-launch-card" aria-labelledby="seb-zoom-heading">
+          <h2 id="seb-zoom-heading"><span className="seb-step-number">2.</span>Join the Zoom meeting on both devices</h2>
+          <p>Your test administrator will send you a Zoom meeting link. The meeting is set to record to the cloud.</p>
+          <p>Open the same link on your exam laptop and your phone. Ensure audio is muted on one device and enabled on the other. It doesn't matter which device records audio.</p>
+          <p>Turn on both cameras. Use the laptop webcam for your front view and keep your phone ready for the room check and side view. You need not share your screen.</p>
+          <p>Before launching SEB, confirm that both camera feeds are visible and the cloud recording has started.</p>
           <div className="seb-launch-actions">
             <a className="secondary button-link" href="https://zoom.us/download" target="_blank" rel="noreferrer">
               Download Zoom
               <span className="sr-only"> (opens in a new tab)</span>
             </a>
-            <a className="secondary button-link" href="https://obsproject.com/download" target="_blank" rel="noreferrer">
-              Download OBS Studio
-              <span className="sr-only"> (opens in a new tab)</span>
-            </a>
           </div>
-          <p>In OBS Studio, select your front webcam and start a local recording.</p>
-          <p>Keep the front camera recording throughout the assessment and save the recording afterward.</p>
         </section>
       )}
 
@@ -172,12 +161,11 @@ export function SebLaunch({ id, authorPays, closed, score, disqualification, fee
           </h2>
           <p>{closed
             ? "Prepare a launch link, then select Launch in SEB to return to the feedback screen."
-            : "Save your work and close all apps besides Zoom, OBS Studio, and this browser window. Prepare a launch link below, then select Launch in SEB. If your browser asks to open Safe Exam Browser, allow it."}</p>
+            : "Keep Zoom open on both devices. On your laptop, save your work and close other apps besides Zoom and this browser window. Prepare a launch link below, then select Launch in SEB. If your browser asks to open Safe Exam Browser, allow it."}</p>
           {!closed && (
             <div className="seb-launch-expectations">
               <p>You will first have 10 minutes to film your test setup.</p>
-              <p>Have a phone or another recording device ready for the room check and side view.</p>
-              <p>Safe Exam Browser may say it can’t find Zoom or OBS Studio. If you have successfully set up Zoom or OBS Studio to record in Step 2 above, you can dismiss that message and continue.</p>
+              <p>Use your phone’s Zoom camera for the room check and side view. Keep both cameras on throughout the assessment.</p>
             </div>
           )}
           <div className="seb-launch-actions">
@@ -306,16 +294,16 @@ export function ProctoredSession({ id, intro }: { id: string; intro: AttemptIntr
         <span>Your assessment starts automatically when this reaches 0:00.</span>
       </div>
       <h2>Record your room and equipment</h2>
-      <p>Start recording audio and video on a separate device, such as your phone. Keep it recording throughout the assessment.</p>
+      <p>Use your phone’s camera in the Zoom meeting to show your room and equipment.</p>
       <ul className="seb-recording-checklist">
         <li>Show a full 360° view of your room.</li>
         <li>Film every port on your computer and monitor.</li>
         <li>Show that you have removed earbuds and smart wearables, including smart glasses and watches.</li>
       </ul>
       <h2>Set up your side camera</h2>
-      <p>Position your phone so the side view includes your head, torso, hands, computer, and monitor. The screen contents don’t need to be visible. Keep both hands inside the frame at all times and leave the phone recording until the assessment ends.</p>
+      <p>Position your phone so the Zoom camera shows your head, torso, hands, computer, and monitor from the side. The screen contents don’t need to be visible. Keep both hands in frame and both Zoom cameras on until the assessment ends.</p>
       <div className="seb-launch-expectations">
-        <p>Select “Begin assessment now” when the room check is complete and both cameras are recording. Do not talk during the assessment.</p>
+        <p>Select “Begin assessment now” when the room check is complete and both cameras are on in the recorded Zoom meeting. Do not talk during the assessment.</p>
       </div>
       <div className="seb-launch-actions">
         <button className="primary" type="button" disabled={working || remaining === 0} onClick={() => void beginAssessment()}>
